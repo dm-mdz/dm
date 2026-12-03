@@ -274,9 +274,9 @@ static void test_tlv(void)
   uint8 au8Small[8];
   uint8 au8Bad[16];
   uint8 au8EmbedNul[4] = {'a', '\0', 'b', 'c'};
-  dm_tlv_wr_st stWr;
-  dm_tlv_rd_st stRd;
-  dm_tlv_item_st stItem;
+  dm_tlv_wr_st stWr = {0};
+  dm_tlv_rd_st stRd = {0};
+  dm_tlv_item_st stItem = {0};
   uint8 u8Val = 0u;
   uint16 u16Val = 0u;
   uint32 u32Val = 0u;

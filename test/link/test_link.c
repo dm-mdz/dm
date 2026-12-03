@@ -22,6 +22,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <signal.h>
+#endif
 
 typedef void (*dm__sys_shutdown_cb)(dm_in int iExitCode, dm_in uint32 u32DrainMs);
 extern int dm__sys_scene_init(dm_in dm__sys_shutdown_cb pfOnShutdown);
@@ -1247,6 +1250,9 @@ int main(void)
 {
   size_t uMemBase = 0u;
 
+#if !defined(_WIN32)
+  (void)signal(SIGPIPE, SIG_IGN);
+#endif
   setvbuf(stdout, NULL, _IONBF, 0);
   dm_mem_tag_init();
   uMemBase = dm_mem_tag_count();

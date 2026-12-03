@@ -22,6 +22,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <signal.h>
+#endif
 
 static int g_iPass = 0;
 static int g_iFail = 0;
@@ -1032,6 +1035,9 @@ static void test_udp_stray_and_malformed_filter(void)
 
 int main(void)
 {
+#if !defined(_WIN32)
+  (void)signal(SIGPIPE, SIG_IGN);
+#endif
   setvbuf(stdout, NULL, _IONBF, 0);
   dm_mem_tag_init();
   printf("==== plug tests (Wave 2 Tier A + Tier B) ====\n");
