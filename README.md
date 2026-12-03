@@ -46,7 +46,7 @@ test/                           模块化测试套件（CTest 自动发现）
   plug/                         双档 dm_plug 测试（方案 A 纯引擎 + 方案 B 四协议 & 后台并发/反向请求/推送）
   mod/                          动态业务模块共享 libdm 热加载 / 在途排空热替换 / 失败原子回滚测试
   cmddm/                        真实双进程端到端测试（拉起 dm_main + 运行 cmddm 测四协议 / 0断连热替换 / 冷重启退出码75）
-  bld/                          22 项静态规范与五层依赖门禁（check_bld.py，含 58 项对抗自测）
+  bld/                          22 项静态规范与五层依赖门禁（check_bld.py，含 81 项对抗自测）
   dm-uvtest/                    适配为 dm_* 的 libuv 核心回归测试
 build.py                        跨平台唯一构建与验证脚本（Python 3）
 CODING_STANDARD.md              C11 极简编码与五层架构规范（人类与 AI 共用正本）
@@ -72,9 +72,10 @@ CODING_STANDARD.md              C11 极简编码与五层架构规范（人类�
 ### 构建与一键验收
 
 ```sh
+python3 build.py hooks                     # 启用 .githooks（提交前强制编译+lint+22项规范并自动签章）
 python3 build.py verify                    # 首选一条龙：22 项门禁 -> Debug 全编(-Werror) -> clang-tidy -> 全量 CTest
 python3 build.py check                     # 仅跑 22 项静态规范、C++20 公共头卫生与五层依赖门禁
-python3 test/bld/check_bld.py --self-test  # 跑 58 项静态门禁对抗自测
+python3 test/bld/check_bld.py --self-test  # 跑 81 项静态门禁对抗自测
 python3 build.py dmcmd release all && python3 build.py dmcmd test   # Release 全量编译与测试
 CMAKE_ARGS="-DDM_ENABLE_TLS=OFF" python3 build.py debug all         # 无 TLS 裁剪构建
 ```

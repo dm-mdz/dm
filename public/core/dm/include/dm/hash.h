@@ -9,16 +9,15 @@
 #ifndef DM_HASH_H
 #define DM_HASH_H
 
+#include <stddef.h> /* 提供 size_t 类型定义 */
+#include <dm/type.h>
+#include <dm.h>
+#include <dm/list.h>
+
 #ifdef __cplusplus
 extern "C"
 {
 #endif
-
-#include <stddef.h> // 提供size_t类型定义
-#include <stdlib.h>
-#include <dm/type.h>
-#include <dm.h>
-#include <dm/list.h>
 
 /**
  ******************************************************************************
@@ -97,7 +96,7 @@ static inline uint32 dm__hash_default_func(dm_in uint32 key)
  * @param pfHashFunc 自定义哈希函数(可为NULL，使用默认函数)
  * @return DM_SUCCESS成功，其他失败
  */
-static inline int dm_hash_init(dm_in dm_hash_table_st *pstTable, dm_in uint32 size,
+static inline int dm_hash_init(dm_out dm_hash_table_st *pstTable, dm_in uint32 size,
                                dm_in uint32 (*pfHashFunc)(uint32 key))
 {
   if (pstTable == NULL || size == 0)
@@ -185,8 +184,8 @@ static inline dm_hash_node_st *dm__hash_create_node(dm_in uint32 key, dm_in void
  * @param pstNode 哈希节点指针
  * @return DM_SUCCESS成功，其他失败
  */
-static inline int dm__hash_add_node(dm_in dm_hash_table_st *pstTable,
-                                    dm_in dm_hash_node_st *pstNode)
+static inline int dm__hash_add_node(dm_io dm_hash_table_st *pstTable,
+                                    dm_io dm_hash_node_st *pstNode)
 {
   if (pstTable == NULL || pstNode == NULL || pstTable->pstBuckets == NULL)
   {
@@ -210,7 +209,7 @@ static inline int dm__hash_add_node(dm_in dm_hash_table_st *pstTable,
  * @param value 值指针
  * @return DM_SUCCESS成功，其他失败
  */
-static inline int dm_hash_add(dm_in dm_hash_table_st *pstTable, dm_in uint32 key, dm_in void *value)
+static inline int dm_hash_add(dm_io dm_hash_table_st *pstTable, dm_in uint32 key, dm_in void *value)
 {
   dm_hash_node_st *pstNode = dm__hash_create_node(key, value);
   if (pstNode == NULL)
@@ -280,8 +279,8 @@ static inline void *dm_hash_find(dm_in const dm_hash_table_st *pstTable, dm_in u
  * @param pstNode 哈希节点指针
  * @return DM_SUCCESS成功，其他失败
  */
-static inline int dm__hash_del_node(dm_in dm_hash_table_st *pstTable,
-                                    dm_in dm_hash_node_st *pstNode)
+static inline int dm__hash_del_node(dm_io dm_hash_table_st *pstTable,
+                                    dm_io dm_hash_node_st *pstNode)
 {
   if (pstTable == NULL || pstNode == NULL || pstTable->pstBuckets == NULL)
   {
@@ -302,7 +301,7 @@ static inline int dm__hash_del_node(dm_in dm_hash_table_st *pstTable,
  * @param pfFree 自定义释放函数(可为NULL)
  * @return DM_SUCCESS成功，其他失败
  */
-static inline int dm_hash_del(dm_in dm_hash_table_st *pstTable, dm_in uint32 key,
+static inline int dm_hash_del(dm_io dm_hash_table_st *pstTable, dm_in uint32 key,
                               dm_in void (*pfFree)(void *))
 {
   dm_hash_node_st *pstNode = dm__hash_find_node(pstTable, key);
@@ -335,7 +334,7 @@ static inline int dm_hash_del(dm_in dm_hash_table_st *pstTable, dm_in uint32 key
  * @param pstTable 哈希表指针
  * @param pfFree 自定义释放函数(可为NULL)
  */
-static inline void dm_hash_destroy(dm_in dm_hash_table_st *pstTable, dm_in void (*pfFree)(void *))
+static inline void dm_hash_destroy(dm_io dm_hash_table_st *pstTable, dm_in void (*pfFree)(void *))
 {
   if (pstTable == NULL || pstTable->pstBuckets == NULL)
   {
@@ -411,9 +410,11 @@ static inline bool_t dm_hash_is_empty(dm_in const dm_hash_table_st *pstTable)
  * @param pstListNode 链表节点指针(临时变量)
  */
 #define DM_HASH_FOREACH(pstTable, pstNode, index, pstListNode)                                     \
-  for ((index) = 0; (index) < (pstTable)->size; (index)++)                                         \
-    DM_LIST_FOREACH(&((pstTable)->pstBuckets[(index)]), (pstListNode))                             \
-  if (((pstNode) = DM_HASH_NODE_ENTRY(pstListNode)) != NULL)
+  for ((index) = 0u; (index) < (pstTable)->size; (index)++)                                        \
+    for ((pstListNode) = (pstTable)->pstBuckets[(index)].stHead.pstNext;                           \
+         ((pstListNode) != &((pstTable)->pstBuckets[(index)].stHead)) &&                           \
+         (((pstNode) = DM_HASH_NODE_ENTRY(pstListNode)), 1);                                       \
+         (pstListNode) = dm_list_next(pstListNode))
 
 /**
  * @brief 安全遍历哈希表的宏定义
@@ -424,9 +425,12 @@ static inline bool_t dm_hash_is_empty(dm_in const dm_hash_table_st *pstTable)
  * @param pstNextListNode 下一个链表节点指针(临时变量)
  */
 #define DM_HASH_FOREACH_SAFE(pstTable, pstNode, index, pstListNode, pstNextListNode)               \
-  for ((index) = 0; (index) < (pstTable)->size; (index)++)                                         \
-    DM_LIST_FOREACH_SAFE(&((pstTable)->pstBuckets[(index)]), (pstListNode), (pstNextListNode))     \
-  if (((pstNode) = DM_HASH_NODE_ENTRY(pstListNode)) != NULL)
+  for ((index) = 0u; (index) < (pstTable)->size; (index)++)                                        \
+    for ((pstListNode) = (pstTable)->pstBuckets[(index)].stHead.pstNext,                           \
+        (pstNextListNode) = dm_list_next(pstListNode);                                             \
+         ((pstListNode) != &((pstTable)->pstBuckets[(index)].stHead)) &&                           \
+         (((pstNode) = DM_HASH_NODE_ENTRY(pstListNode)), 1);                                       \
+         (pstListNode) = (pstNextListNode), (pstNextListNode) = dm_list_next(pstNextListNode))
 
 #ifdef __cplusplus
 }

@@ -235,19 +235,42 @@ def check_format():
     return msgs
 
 
-def check_static_prefix(dm_core=DM_CORE):
+def check_static_prefix(root=ROOT):
     bad = []
-    sig = re.compile(r"^\s*static\s+(?!inline\b)[\w\s\*]*?\b(\w+)\s*\([^;]*$")
-    for path in our_files(dm_core):
-        public_header = os.sep + "include" + os.sep in path
-        for no, line in code_lines(path):
-            m = sig.match(line)
-            if not m:
-                continue
-            if public_header and "inline" in line:
-                continue
-            if not m.group(1).startswith("dm__"):
-                bad.append(f"{rel(path)}:{no}: {line.strip()}")
+    # 剥除函数体后匹配顶层非 inline static 函数（含跨行返回类型与声明），排除函数指针变量 (*name)
+    sig = re.compile(
+        r"(?:^|;)\s*static\s+(?!inline\b)([^;=()]+?)\b([A-Za-z_]\w*)\s*\((?!\s*\*)[^;{}]*\)\s*;",
+        re.M | re.S,
+    )
+    skip_names = frozenset((
+        "const", "volatile", "struct", "union", "enum", "unsigned", "signed",
+        "long", "short", "void", "int", "char", "float", "double", "return",
+        "if", "for", "while", "switch", "sizeof", "_Static_assert",
+    ))
+    targets = (
+        (os.path.join(root, "public", "core", "dm"), "dm__"),
+        (os.path.join(root, "public", "plug", "dm_plug"), "dm__plug_"),
+        (os.path.join(root, "public", "plug", "cmddm"), "dm__cmddm_"),
+    )
+    for base, prefix in targets:
+        for path in our_files(base, root=root):
+            with open(path, encoding="utf-8", errors="replace") as f:
+                raw = f.read()
+            clean = _strip_preprocessor(strip_extern_c(strip_comments(raw, blank_strings=True)))
+            flat = _flatten_header_top(clean)
+            for m in sig.finditer(flat):
+                lead = m.group(1)
+                name = m.group(2)
+                if name in skip_names:
+                    continue
+                if re.search(r"\binline\b", lead):
+                    continue
+                if not name.startswith(prefix):
+                    line_no = flat.count("\n", 0, m.start(2)) + 1
+                    bad.append(
+                        f"{rel(path, root=root)}:{line_no}: static function '{name}' "
+                        f"must start with '{prefix}'"
+                    )
     return bad
 
 
@@ -370,25 +393,46 @@ def check_unsafe_c(bases=(DM_CORE, PLUG, SRC)):
     return bad
 
 
-def check_raw_malloc(src=SRC):
+RAW_MALLOC_WHITELIST = frozenset((
+    "public/core/dm/src/infra/mem.c",
+    "public/core/dm/src/adapter/adapter.c",
+))
+
+
+def check_raw_malloc(bases=None, root=ROOT):
+    if bases is None:
+        bases = (
+            os.path.join(root, "src"),
+            os.path.join(root, "public", "core", "dm"),
+        )
     bad = []
     pat = re.compile(r"\b(malloc|calloc|realloc|strdup|free)\s*\(")
-    for path in our_files(src):
-        for no, line in code_lines(path, blank_strings=True):
-            if pat.search(line):
-                bad.append(f"{rel(path)}:{no}: direct heap call -> {line.strip()}")
+    for base in bases:
+        for path in our_files(base, root=root):
+            rpath = rel(path, root=root)
+            if rpath in RAW_MALLOC_WHITELIST:
+                continue
+            for no, line in code_lines(path, blank_strings=True):
+                if pat.search(line):
+                    bad.append(f"{rpath}:{no}: direct heap call -> {line.strip()}")
     return bad
 
 
-def check_func_lines(bases=(DM_CORE, SRC, PLUG)):
+def check_func_lines(bases=None, root=ROOT):
+    if bases is None:
+        bases = (
+            os.path.join(root, "public", "core", "dm"),
+            os.path.join(root, "src"),
+            os.path.join(root, "public", "plug"),
+        )
     bad = []
     kw = re.compile(r"^(if|for|while|switch|else|do|struct|union|enum|typedef)\b")
     for base in bases:
-        for path in our_files(base, exts=(".c",)):
+        for path in our_files(base, exts=(".c", ".h"), skip_gen=True, root=root):
             with open(path, encoding="utf-8", errors="replace") as f:
                 raw = f.read()
             raw_lines = raw.split("\n")
-            lines = strip_extern_c(strip_comments(raw, blank_strings=True)).split("\n")
+            lines = _strip_preprocessor(strip_extern_c(strip_comments(raw, blank_strings=True))).split("\n")
             in_fn = False
             fn_start = 0
             fn_sig = ""
@@ -435,7 +479,7 @@ def check_func_lines(bases=(DM_CORE, SRC, PLUG)):
                         length = idx - fn_start + 1
                         if length > MAX_FUNC_LINES and not fn_allow:
                             bad.append(
-                                f"{rel(path)}:{fn_start}-{idx}: {length} lines "
+                                f"{rel(path, root=root)}:{fn_start}-{idx}: {length} lines "
                                 f"(limit {MAX_FUNC_LINES}) -> {fn_sig}"
                             )
                         in_fn = False
@@ -446,6 +490,12 @@ def check_func_lines(bases=(DM_CORE, SRC, PLUG)):
 UV_LEAK_WHITELIST = frozenset((
     "public/plug/dm_plug/src/plug_client.c",
 ))
+
+# dm.c / infra/mem.c 仅允许这两处变参/全局分配器直通桥接，禁止引入 <uv.h> 或其他 uv_* 调用
+DM_UV_BRIDGE_SYMS = {
+    "public/core/dm/src/dm.c": frozenset(("uv_loop_configure", "uv_replace_allocator")),
+    "public/core/dm/src/infra/mem.c": frozenset(("uv_replace_allocator",)),
+}
 
 MBEDTLS_LEAK_WHITELIST = frozenset((
     "public/plug/dm_plug/src/plug_client.c",
@@ -459,6 +509,7 @@ def check_no_uv_leak(bases=None, pub_inc_bases=None, mbedtls_bases=None, root=RO
             os.path.join(root, "src"),
             os.path.join(root, "public", "plug"),
             os.path.join(root, "public", "core", "dm", "include"),
+            os.path.join(root, "public", "core", "dm", "src"),
         )
     if pub_inc_bases is None:
         pub_inc_bases = (os.path.join(root, "public", "core", "dm", "include"),)
@@ -468,6 +519,14 @@ def check_no_uv_leak(bases=None, pub_inc_bases=None, mbedtls_bases=None, root=RO
             os.path.join(root, "public", "plug"),
             os.path.join(root, "public", "core", "dm"),
         )
+    all_pub_inc_bases = list(pub_inc_bases)
+    plug_root = os.path.join(root, "public", "plug")
+    if os.path.isdir(plug_root):
+        for mod in sorted(os.listdir(plug_root)):
+            inc_d = os.path.join(plug_root, mod, "include")
+            if os.path.isdir(inc_d):
+                all_pub_inc_bases.append(inc_d)
+
     bad = []
     inc_uv = re.compile(
         r'#\s*include\s*[<"](?:[^>"]*/)?(?:uv\.h|uv/[^>"]+\.h)[>"]'
@@ -488,10 +547,14 @@ def check_no_uv_leak(bases=None, pub_inc_bases=None, mbedtls_bases=None, root=RO
         r'arpa/inet\.h|netdb\.h|ifaddrs\.h)[>"]',
         re.I,
     )
+    inc_stdatomic = re.compile(r'#\s*include\s*[<"](?:[^>"]*/)?stdatomic\.h[>"]')
+    atomic_kw = re.compile(r"\b_Atomic\b")
+
     for base in bases:
         for path in our_files(base, root=root):
             rpath = rel(path, root=root)
             uv_allowed = rpath in UV_LEAK_WHITELIST
+            bridge_syms = DM_UV_BRIDGE_SYMS.get(rpath)
             for no, line in code_lines(path, blank_strings=False, splice=True):
                 if rpath == "public/core/dm/include/dm.h" and dm_bridge_inc.match(line):
                     continue
@@ -501,7 +564,10 @@ def check_no_uv_leak(bases=None, pub_inc_bases=None, mbedtls_bases=None, root=RO
                     bad.append(f"{rpath}:{no}: forbidden libuv header -> {line.strip()}")
             if not uv_allowed:
                 for no, line in code_lines(path, blank_strings=True, splice=True):
-                    if uv_sym.search(line):
+                    syms = uv_sym.findall(line)
+                    if bridge_syms is not None:
+                        syms = [s for s in syms if s not in bridge_syms]
+                    if syms:
                         bad.append(f"{rpath}:{no}: forbidden uv_*/UV_* symbol -> {line.strip()}")
     for base in mbedtls_bases:
         for path in our_files(base, root=root):
@@ -519,36 +585,71 @@ def check_no_uv_leak(bases=None, pub_inc_bases=None, mbedtls_bases=None, root=RO
             for no, line in code_lines(path, blank_strings=False, splice=True):
                 if inc_sys_leak.search(line):
                     bad.append(f"{rel(path, root=root)}:{no}: forbidden OS header in public include -> {line.strip()}")
+    for base in all_pub_inc_bases:
+        for path in our_files(base, exts=(".h",), skip_gen=True, root=root):
+            rpath = rel(path, root=root)
+            for no, line in code_lines(path, blank_strings=False, splice=True):
+                if inc_stdatomic.search(line):
+                    bad.append(f"{rpath}:{no}: forbidden <stdatomic.h> in public header -> {line.strip()}")
+            for no, line in code_lines(path, blank_strings=True, splice=True):
+                if atomic_kw.search(line):
+                    bad.append(f"{rpath}:{no}: forbidden _Atomic in public header -> {line.strip()}")
     return bad
 
 
-def check_global_prefix(bases=(DM_CORE, SRC, PLUG)):
+def check_global_prefix(bases=None, root=ROOT):
+    if bases is None:
+        bases = (
+            os.path.join(root, "public", "core", "dm"),
+            os.path.join(root, "src"),
+            os.path.join(root, "public", "plug"),
+        )
     bad = []
-    skip_kw = re.compile(r"^(static|extern|typedef|return|case|default)\b")
+    skip_top_kw = re.compile(r"^(?:extern|typedef|return|case|default)\b")
+    static_const_re = re.compile(r"^(?:static\s+const|const\s+static)\b")
+    static_inline_re = re.compile(r"^(?:static\s+inline|inline\s+static)\b")
     decl_pat = re.compile(
-        r"^(?:(?:const|volatile|_Atomic)\s+)*"
+        r"^(?:(?:static|const|volatile|_Atomic|_Thread_local)\s+)*"
         r"(?:(?:struct|union|enum)\s+[A-Za-z_]\w*|(?:(?:unsigned|signed|long|short)\s+)*[A-Za-z_]\w*)"
         r"(?:\s*(?:\*+\s*(?:const\s+|volatile\s+)*)|\s+)"
         r"([A-Za-z_]\w*)\s*(?:\[[^\]]*\])?\s*(?:=|;)"
     )
     for base in bases:
-        for path in our_files(base, exts=(".c",)):
+        for path in our_files(base, exts=(".c",), root=root):
             depth = 0
+            in_init_depth = -1
             with open(path, encoding="utf-8", errors="replace") as f:
-                clean = strip_extern_c(strip_comments(f.read(), blank_strings=True))
+                clean = _strip_preprocessor(strip_extern_c(strip_comments(f.read(), blank_strings=True)))
             for no, line in enumerate(clean.split("\n"), 1):
                 s = line.strip()
-                if depth == 0 and s and not s.startswith("#") and not skip_kw.match(s):
-                    head = s.split("=", 1)[0]
-                    if "(" not in head and "{" not in head:
-                        m = decl_pat.match(s)
-                        if m and not m.group(1).startswith("g_"):
-                            bad.append(
-                                f"{rel(path)}:{no}: non-static global '{m.group(1)}' missing g_ prefix"
-                            )
-                depth += line.count("{") - line.count("}")
-                if depth < 0:
+                if s and not s.startswith("#"):
+                    if depth == 0:
+                        if not skip_top_kw.match(s) and not static_const_re.match(s) and not static_inline_re.match(s):
+                            head = s.split("=", 1)[0]
+                            if "(" not in head and "{" not in head:
+                                m = decl_pat.match(s)
+                                if m and not m.group(1).startswith("g_"):
+                                    kind = "static global" if s.startswith("static") else "non-static global"
+                                    bad.append(
+                                        f"{rel(path, root=root)}:{no}: {kind} '{m.group(1)}' missing g_ prefix"
+                                    )
+                    elif in_init_depth < 0 and s.startswith("static") and re.match(r"^static\b", s):
+                        if not static_const_re.match(s) and not static_inline_re.match(s):
+                            head = s.split("=", 1)[0]
+                            if "(" not in head and "{" not in head:
+                                m = decl_pat.match(s)
+                                if m and not m.group(1).startswith("s_"):
+                                    bad.append(
+                                        f"{rel(path, root=root)}:{no}: function-local static '{m.group(1)}' missing s_ prefix"
+                                    )
+                opens = line.count("{")
+                closes = line.count("}")
+                if depth == 0 and opens > 0 and ("=" in line or s.startswith(("struct", "union", "enum", "typedef"))):
+                    in_init_depth = 0
+                depth += opens - closes
+                if depth <= 0:
                     depth = 0
+                    in_init_depth = -1
     return bad
 
 
@@ -601,6 +702,7 @@ def check_param_direction(bases=None):
 
 _C_TOK_RE = re.compile(r"[A-Za-z_]\w*|[{}()\[\];=,:?]")
 _CTRL_PARENS_KW = frozenset(("if", "for", "while", "switch"))
+_FOREACH_MACRO_RE = re.compile(r"^DM_[A-Z0-9_]*FOREACH[A-Z0-9_]*$")
 _NON_FN_KW = frozenset(("if", "for", "while", "switch", "else", "do", "struct", "union", "enum", "typedef", "return"))
 
 
@@ -656,8 +758,10 @@ def _classify_open_brace(tokens, i, brace_stack):
         return "ctrl", ""
     if prev == ")":
         open_p = _match_open_paren_back(tokens, i - 1)
-        if open_p > 0 and tokens[open_p - 1][0] in _CTRL_PARENS_KW:
-            return "ctrl", ""
+        if open_p > 0:
+            ctrl_tok = tokens[open_p - 1][0]
+            if ctrl_tok in _CTRL_PARENS_KW or _FOREACH_MACRO_RE.match(ctrl_tok):
+                return "ctrl", ""
         return "init", ""
     if prev in ("=", ",", "(", "[", "?"):
         return "init", ""
@@ -668,10 +772,16 @@ def _classify_open_brace(tokens, i, brace_stack):
     return "bare", ""
 
 
-def check_nesting_depth(bases=(DM_CORE, SRC, PLUG)):
+def check_nesting_depth(bases=None, root=ROOT):
+    if bases is None:
+        bases = (
+            os.path.join(root, "public", "core", "dm"),
+            os.path.join(root, "src"),
+            os.path.join(root, "public", "plug"),
+        )
     bad = []
     for base in bases:
-        for path in our_files(base, exts=(".c",)):
+        for path in our_files(base, exts=(".c", ".h"), skip_gen=True, root=root):
             with open(path, encoding="utf-8", errors="replace") as f:
                 raw = f.read()
             clean = _strip_preprocessor(strip_extern_c(strip_comments(raw, blank_strings=True)))
@@ -703,7 +813,7 @@ def check_nesting_depth(bases=(DM_CORE, SRC, PLUG)):
                         elif popped == "fn":
                             if max_ctrl > MAX_NESTING_DEPTH:
                                 bad.append(
-                                    f"{rel(path)}:{max_line}: control-flow nesting depth "
+                                    f"{rel(path, root=root)}:{max_line}: control-flow nesting depth "
                                     f"{max_ctrl} (limit {MAX_NESTING_DEPTH}) in {fn_name}()"
                                 )
                             fn_name = ""
@@ -712,10 +822,16 @@ def check_nesting_depth(bases=(DM_CORE, SRC, PLUG)):
     return bad
 
 
-def check_control_braces(bases=(DM_CORE, SRC, PLUG)):
+def check_control_braces(bases=None, root=ROOT):
+    if bases is None:
+        bases = (
+            os.path.join(root, "public", "core", "dm"),
+            os.path.join(root, "src"),
+            os.path.join(root, "public", "plug"),
+        )
     bad = []
     for base in bases:
-        for path in our_files(base, exts=(".c",)):
+        for path in our_files(base, exts=(".c", ".h"), skip_gen=True, root=root):
             with open(path, encoding="utf-8", errors="replace") as f:
                 raw = f.read()
             clean = _strip_preprocessor(strip_extern_c(strip_comments(raw, blank_strings=True)))
@@ -736,7 +852,7 @@ def check_control_braces(bases=(DM_CORE, SRC, PLUG)):
                 if not in_fn:
                     last_closed = None
                     continue
-                if tok in ("if", "for", "while"):
+                if tok in ("if", "for", "while") or _FOREACH_MACRO_RE.match(tok):
                     if i + 1 < n and tokens[i + 1][0] == "(":
                         close_p = _match_close_paren_fwd(tokens, i + 1)
                         if close_p != -1 and close_p + 1 < n:
@@ -746,13 +862,13 @@ def check_control_braces(bases=(DM_CORE, SRC, PLUG)):
                                 continue
                             if nxt != "{":
                                 bad.append(
-                                    f"{rel(path)}:{line_no}: braceless '{tok}' statement "
+                                    f"{rel(path, root=root)}:{line_no}: braceless '{tok}' statement "
                                     f"(must wrap body in {{}})"
                                 )
                 elif tok == "else":
                     if i + 1 < n and tokens[i + 1][0] not in ("{", "if"):
                         bad.append(
-                            f"{rel(path)}:{line_no}: braceless 'else' statement "
+                            f"{rel(path, root=root)}:{line_no}: braceless 'else' statement "
                             f"(must wrap body in {{}})"
                         )
                 last_closed = None
@@ -1062,10 +1178,32 @@ def check_layers(root=ROOT):
                         )
 
     # 3b) public/core/dm/include/ 下所有手写 .h 禁止重新对外暴露 dm_link_dispatch，且严禁跨层头污染
-    dm_inc_link_forbid_t = re.compile(r"(?:^|/)dm/(?:link_tls|mod)\.h$")
-    dm_inc_link_forbid_r = re.compile(r"^public/core/dm/include/dm/(?:link_tls|mod)\.h$")
+    dm_inc_upper_forbid_t = re.compile(
+        r"(?:^|/)(?:plug|dm_plug|cmddm)/"
+        r"|(?:^|/)(?:plug|plug_client|cmddm|cmddm_internal)\.h$"
+        r"|^(?:\.\./)*src/"
+    )
+    dm_inc_upper_forbid_r = re.compile(r"^(?:src|public/plug)/")
+    dm_inc_infra_forbid_t = re.compile(r"(?:^|/)dm/(?:gather|link|link_tls|mod)\.h$")
+    dm_inc_infra_forbid_r = re.compile(r"^public/core/dm/include/dm/(?:gather|link|link_tls|mod)\.h$")
     dm_inc_gather_forbid_t = re.compile(r"(?:^|/)dm/(?:link|link_tls|mod)\.h$")
     dm_inc_gather_forbid_r = re.compile(r"^public/core/dm/include/dm/(?:link|link_tls|mod)\.h$")
+    dm_inc_link_forbid_t = re.compile(r"(?:^|/)dm/(?:link_tls|mod)\.h$")
+    dm_inc_link_forbid_r = re.compile(r"^public/core/dm/include/dm/(?:link_tls|mod)\.h$")
+    dm_inc_tls_forbid_t = re.compile(r"(?:^|/)dm/(?:gather|mod)\.h$")
+    dm_inc_tls_forbid_r = re.compile(r"^public/core/dm/include/dm/(?:gather|mod)\.h$")
+    dm_inc_infra_hdrs = frozenset((
+        "public/core/dm/include/dm/type.h",
+        "public/core/dm/include/dm/version.h",
+        "public/core/dm/include/dm/errno.h",
+        "public/core/dm/include/dm/mem.h",
+        "public/core/dm/include/dm/log.h",
+        "public/core/dm/include/dm/tlv.h",
+        "public/core/dm/include/dm/list.h",
+        "public/core/dm/include/dm/hash.h",
+        "public/core/dm/include/dm/frame.h",
+        "public/core/dm/include/dm/sys_proto.h",
+    ))
     for hdr in our_files(dm_inc, exts=(".h",), skip_gen=True, root=root):
         rpath = rel(hdr, root=root)
         with open(hdr, encoding="utf-8", errors="replace") as f:
@@ -1073,14 +1211,22 @@ def check_layers(root=ROOT):
         for no, line in enumerate(clean_hdr.split("\n"), 1):
             if re.search(r"\bdm_link_dispatch\b", line):
                 bad.append(f"{rpath}:{no}: [dm/include] must not re-export dm_link_dispatch -> {line.strip()}")
-        if rpath == "public/core/dm/include/dm/link.h":
-            for no, _d, target, resolved, raw in _iter_includes(hdr, rpath):
-                if _match_layer_forbid(dm_inc_link_forbid_t, dm_inc_link_forbid_r, target, resolved):
-                    bad.append(f"{rpath}:{no}: [dm/include] link.h must not include '{target}' -> {raw}")
-        elif rpath == "public/core/dm/include/dm/gather.h":
-            for no, _d, target, resolved, raw in _iter_includes(hdr, rpath):
+        for no, _d, target, resolved, raw in _iter_includes(hdr, rpath):
+            if _match_layer_forbid(dm_inc_upper_forbid_t, dm_inc_upper_forbid_r, target, resolved):
+                bad.append(f"{rpath}:{no}: [dm/include] forbidden upper include '{target}' -> {raw}")
+                continue
+            if rpath in dm_inc_infra_hdrs:
+                if _match_layer_forbid(dm_inc_infra_forbid_t, dm_inc_infra_forbid_r, target, resolved):
+                    bad.append(f"{rpath}:{no}: [dm/include] infra header must not include '{target}' -> {raw}")
+            elif rpath == "public/core/dm/include/dm/gather.h":
                 if _match_layer_forbid(dm_inc_gather_forbid_t, dm_inc_gather_forbid_r, target, resolved):
                     bad.append(f"{rpath}:{no}: [dm/include] gather.h must not include '{target}' -> {raw}")
+            elif rpath == "public/core/dm/include/dm/link.h":
+                if _match_layer_forbid(dm_inc_link_forbid_t, dm_inc_link_forbid_r, target, resolved):
+                    bad.append(f"{rpath}:{no}: [dm/include] link.h must not include '{target}' -> {raw}")
+            elif rpath == "public/core/dm/include/dm/link_tls.h":
+                if _match_layer_forbid(dm_inc_tls_forbid_t, dm_inc_tls_forbid_r, target, resolved):
+                    bad.append(f"{rpath}:{no}: [dm/include] link_tls.h must not include '{target}' -> {raw}")
 
     # 3c) public/core/dm/src/scenario/: DM 内置系统场景层（与 src/scenario/ 同规范）
     #     允许包含 adapter/infra/service/link 与 dm/mod.h 等核心头及自身同名私有头；
@@ -1609,10 +1755,236 @@ def run_layer_self_test():
             {"src/main.c": "void f(void) { (void)psa_crypto_init(); }\n"},
             "forbidden mbedtls_*/MBEDTLS_*/psa_*/PSA_* symbol",
         )
+
+        # 通用门禁自测辅助器（覆盖 6 类收口盲区：P1-GATE-01..06）
+        def _expect_fn_fail(case_name, fn, files_map, needle):
+            nonlocal passed, failed
+            case_dir = os.path.join(tmp, case_name)
+            for rp, txt in files_map.items():
+                _write(case_dir, rp, txt)
+            bad = fn(root=case_dir)
+            if any(needle in msg for msg in bad):
+                passed += 1
+                print(f"PASS  [catch] {case_name} -> {bad[0]}")
+            else:
+                failed += 1
+                print(f"FAIL  [miss]  {case_name} (expected '{needle}', got {bad})")
+
+        def _expect_fn_pass(case_name, fn, files_map):
+            nonlocal passed, failed
+            case_dir = os.path.join(tmp, case_name)
+            for rp, txt in files_map.items():
+                _write(case_dir, rp, txt)
+            bad = fn(root=case_dir)
+            if not bad:
+                passed += 1
+                print(f"PASS  [allow] {case_name} -> 0 violations")
+            else:
+                failed += 1
+                print(f"FAIL  [fp]    {case_name} -> unexpected: {bad}")
+
+        # P1-GATE-01: DM_*_FOREACH* 计入嵌套与花括号检查，且覆盖手写 .h
+        _expect_fn_fail(
+            "14a_rule09_foreach_nesting_over_4",
+            check_nesting_depth,
+            {
+                "public/core/dm/src/link/deep.c": (
+                    "void f(void)\n{\n"
+                    "  DM_LIST_FOREACH(l, n)\n  {\n"
+                    "    if (a)\n    {\n"
+                    "      if (b)\n      {\n"
+                    "        if (c)\n        {\n"
+                    "          if (d)\n          {\n"
+                    "            x();\n"
+                    "          }\n        }\n      }\n    }\n  }\n}\n"
+                )
+            },
+            "nesting depth 5",
+        )
+        _expect_fn_fail(
+            "14b_rule10_braceless_foreach",
+            check_control_braces,
+            {
+                "public/core/dm/src/link/nobrace.c": (
+                    "void f(void)\n{\n"
+                    "  DM_LIST_FOREACH(l, n)\n"
+                    "    x();\n"
+                    "}\n"
+                )
+            },
+            "braceless 'DM_LIST_FOREACH'",
+        )
+        _expect_fn_fail(
+            "14c_rule10_header_braceless_if",
+            check_control_braces,
+            {
+                "public/core/dm/include/dm/bad_hdr.h": (
+                    "static inline void f(int a)\n{\n"
+                    "  if (a)\n    return;\n"
+                    "}\n"
+                )
+            },
+            "braceless 'if'",
+        )
+        _expect_fn_fail(
+            "14d_rule09_header_nesting_over_4",
+            check_nesting_depth,
+            {
+                "public/core/dm/include/dm/deep_hdr.h": (
+                    "static inline void f(void)\n{\n"
+                    "  if (a) { if (b) { if (c) { if (d) { if (e) { x(); } } } } }\n"
+                    "}\n"
+                )
+            },
+            "nesting depth 5",
+        )
+        _expect_fn_pass(
+            "14e_rule09_10_valid_foreach_depth_4",
+            check_nesting_depth,
+            {
+                "public/core/dm/src/link/ok.c": (
+                    "void f(void)\n{\n"
+                    "  DM_HASH_FOREACH(t, n, i, l)\n  {\n"
+                    "    if (a) { if (b) { if (c) { x(); } } }\n"
+                    "  }\n}\n"
+                )
+            },
+        )
+
+        # P1-GATE-02: T-RULE-04 覆盖 public/core/dm/，仅白名单 mem.c 与 adapter.c
+        _expect_fn_fail(
+            "15a_rule04_dm_core_raw_malloc",
+            check_raw_malloc,
+            {"public/core/dm/src/link/bad.c": "void *f(void) { return malloc(16); }\n"},
+            "direct heap call",
+        )
+        _expect_fn_pass(
+            "15b_rule04_mem_c_and_plug_allowed",
+            check_raw_malloc,
+            {
+                "public/core/dm/src/infra/mem.c": "void *f(void) { return malloc(16); }\n",
+                "public/plug/dm_plug/src/plug.c": "void *f(void) { return malloc(16); }\n",
+            },
+        )
+
+        # P1-GATE-03: T-RULE-07 文件作用域 static 须 g_，函数内 static 须 s_，static const 放行
+        _expect_fn_fail(
+            "16a_rule07_static_global_missing_g",
+            check_global_prefix,
+            {"public/core/dm/src/dm.c": "static int bad_global = 0;\n"},
+            "static global 'bad_global' missing g_ prefix",
+        )
+        _expect_fn_fail(
+            "16b_rule07_func_local_static_missing_s",
+            check_global_prefix,
+            {"public/core/dm/src/dm.c": "void f(void)\n{\n  static char buf[16];\n  (void)buf;\n}\n"},
+            "function-local static 'buf' missing s_ prefix",
+        )
+        _expect_fn_pass(
+            "16c_rule07_valid_g_s_and_static_const",
+            check_global_prefix,
+            {
+                "public/core/dm/src/dm.c": (
+                    "static const int kTable[2] = {1, 2};\n"
+                    "static int g_iOk = 0;\n"
+                    "void f(void)\n{\n"
+                    "  static char s_acBuf[16];\n"
+                    "  static const char acLit[] = \"ok\";\n"
+                    "  (void)kTable; (void)g_iOk; (void)s_acBuf; (void)acLit;\n"
+                    "}\n"
+                )
+            },
+        )
+
+        # P1-GATE-04: T-BLD-06 扩展至 dm_plug/cmddm 且支持多行返回类型签名
+        _expect_fn_fail(
+            "17a_bld06_dm_plug_bad_prefix",
+            check_static_prefix,
+            {"public/plug/dm_plug/src/plug_client.c": "static void dm__cli_bad(void)\n{\n  return;\n}\n"},
+            "must start with 'dm__plug_'",
+        )
+        _expect_fn_fail(
+            "17b_bld06_cmddm_bad_prefix",
+            check_static_prefix,
+            {"public/plug/cmddm/src/cmd.c": "static int helper_bad(void)\n{\n  return 0;\n}\n"},
+            "must start with 'dm__cmddm_'",
+        )
+        _expect_fn_fail(
+            "17c_bld06_multiline_static_sig",
+            check_static_prefix,
+            {"public/core/dm/src/dm.c": "static const char *\nbad_multiline(void)\n{\n  return 0;\n}\n"},
+            "must start with 'dm__'",
+        )
+        _expect_fn_pass(
+            "17d_bld06_valid_prefixes_and_inline",
+            check_static_prefix,
+            {
+                "public/core/dm/src/dm.c": "static const char *\ndm__ok(void)\n{\n  return 0;\n}\n",
+                "public/plug/dm_plug/src/plug_client.c": "static void dm__plug_cli_ok(void)\n{\n}\n",
+                "public/plug/cmddm/src/cmd.c": "static int dm__cmddm_ok(void)\n{\n  return 0;\n}\n",
+                "public/core/dm/include/dm/list.h": "static inline void dm_list_ok(void)\n{\n}\n",
+            },
+        )
+
+        # P1-GATE-05: T-LAYER-01 全量校验 public/core/dm/include/dm/*.h 层级
+        _expect_fail(
+            "18a_dm_inc_infra_mem_h_forbids_gather_h",
+            {"public/core/dm/include/dm/mem.h": "#include <dm/gather.h>\n"},
+            "[dm/include]",
+        )
+        _expect_fail(
+            "18b_dm_inc_infra_log_h_forbids_link_h",
+            {"public/core/dm/include/dm/log.h": "#include <dm/link.h>\n"},
+            "[dm/include]",
+        )
+        _expect_fail(
+            "18c_dm_inc_link_tls_h_forbids_mod_h",
+            {"public/core/dm/include/dm/link_tls.h": "#include <dm/mod.h>\n"},
+            "[dm/include]",
+        )
+
+        # P1-GATE-06: T-RULE-06 禁止 dm/src/{service,link,scenario}/mod.c 裸调 uv_*，且禁止公共头出现 <stdatomic.h>/_Atomic
+        _expect_rule06_fail(
+            "19a_rule06_dm_link_raw_uv_sym",
+            {"public/core/dm/src/link/link.c": "void f(void) { (void)uv_now(0); }\n"},
+            "forbidden uv_*/UV_* symbol",
+        )
+        _expect_rule06_fail(
+            "19b_rule06_dm_mod_raw_uv_hdr",
+            {"public/core/dm/src/mod.c": "#include <uv.h>\n"},
+            "forbidden libuv header",
+        )
+        _expect_rule06_fail(
+            "19c_rule06_pub_hdr_stdatomic_inc",
+            {"public/core/dm/include/dm/mem.h": "#include <stdatomic.h>\n"},
+            "forbidden <stdatomic.h> in public header",
+        )
+        _expect_rule06_fail(
+            "19d_rule06_plug_hdr_atomic_kw",
+            {"public/plug/dm_plug/include/plug.h": "typedef struct { _Atomic int x; } a_st;\n"},
+            "forbidden _Atomic in public header",
+        )
+        _expect_rule06_pass(
+            "19e_rule06_dm_c_and_mem_c_bridge_only_allowed",
+            {
+                "public/core/dm/src/dm.c": (
+                    "int a(void) { return uv_loop_configure(0, 0); }\n"
+                    "int b(void) { return uv_replace_allocator(0, 0, 0, 0); }\n"
+                ),
+                "public/core/dm/src/infra/mem.c": (
+                    "int c(void) { return uv_replace_allocator(0, 0, 0, 0); }\n"
+                ),
+            },
+        )
+        _expect_rule06_fail(
+            "19f_rule06_mem_c_other_uv_sym_rejected",
+            {"public/core/dm/src/infra/mem.c": "void f(void) { (void)uv_now(0); }\n"},
+            "forbidden uv_*/UV_* symbol",
+        )
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
-    print(f"==== T-LAYER-01/T-RULE-06 self-test: {passed} passed, {failed} failed ====")
+    print(f"==== Gate adversarial self-test: {passed} passed, {failed} failed ====")
     return 1 if failed else 0
 
 
@@ -1693,10 +2065,22 @@ def check_cpp20_headers():
         res = subprocess.run(cmd, input=probe, text=True, capture_output=True)
     except OSError as exc:
         return [f"T-BLD-10: failed to run C++ compiler '{cxx}': {exc}"]
-    if res.returncode == 0:
-        return []
-    lines = [ln for ln in (res.stderr or res.stdout).splitlines() if ln.strip()]
-    return lines[:30] or [f"C++20 header probe failed (exit {res.returncode})"]
+    if res.returncode != 0:
+        lines = [ln for ln in (res.stderr or res.stdout).splitlines() if ln.strip()]
+        return lines[:30] or [f"C++20 combined header probe failed (exit {res.returncode})"]
+
+    # 逐个公共头独立自包含编译检查（防隐式依赖前置头）
+    bad = []
+    for inc_line in includes:
+        try:
+            r_one = subprocess.run(cmd, input=inc_line + "\n", text=True, capture_output=True)
+        except OSError as exc:
+            return [f"T-BLD-10: failed to run C++ compiler '{cxx}': {exc}"]
+        if r_one.returncode != 0:
+            err_lines = [ln for ln in (r_one.stderr or r_one.stdout).splitlines() if ln.strip()]
+            detail = err_lines[0] if err_lines else f"exit {r_one.returncode}"
+            bad.append(f"standalone {inc_line} failed: {detail}")
+    return bad
 
 
 _TYPEDEF_FNPTR_RE = re.compile(r"\(\s*\*\s*([A-Za-z_]\w*)\s*\)\s*\(")
@@ -1854,23 +2238,23 @@ def main(argv=None):
     checks = [
         ("T-BLD-03   no upper-business words in dm core", check_words),
         ("T-BLD-05   clang-format has no diff (all own handwritten files)", check_format),
-        ("T-BLD-06   static functions in dm core are prefixed dm__", check_static_prefix),
+        ("T-BLD-06   static functions prefixed dm__ / dm__plug_ / dm__cmddm_ (incl. multiline)", check_static_prefix),
         ("T-BLD-07   dm core includes no plug / src headers", check_includes),
         ("T-BLD-08   all own .c/.h files use LF line endings", check_lf_eol),
         ("T-BLD-09   all own handwritten .c/.h files have standard top Doxygen banner", check_file_banners),
-        ("T-BLD-10   C++20 public header hygiene (-std=c++20 -Wall -Wextra -Werror)", check_cpp20_headers),
+        ("T-BLD-10   C++20 public header hygiene (combined + per-header standalone -Werror)", check_cpp20_headers),
         ("T-BLD-11   no test files/includes/macros in production code (public/ and src/)", check_no_test_in_prod),
         ("T-LOG-16   no raw printing in dm core / src", check_prints),
         ("T-RULE-01  .c file <= 2200 lines in dm / plug / src", check_file_lines),
         ("T-RULE-02  OS macros restricted to src/plat/", check_os_macros),
         ("T-RULE-03  no banned C string funcs, '| 0x20', or bare '+= snprintf'", check_unsafe_c),
-        ("T-RULE-04  no raw malloc/free in src/", check_raw_malloc),
-        ("T-RULE-05  function body <= 150 lines in dm / plug / src", check_func_lines),
-        ("T-RULE-06  no <uv.h>/uv_* or <mbedtls/*>/mbedtls_* leak (and no 13 OS headers in dm/include)", check_no_uv_leak),
-        ("T-RULE-07  non-static globals prefixed g_ in dm / plug / src", check_global_prefix),
+        ("T-RULE-04  no raw malloc/free in src/ and dm/ (only mem.c / adapter.c whitelisted)", check_raw_malloc),
+        ("T-RULE-05  function body <= 150 lines in dm / plug / src (.c and handwritten .h)", check_func_lines),
+        ("T-RULE-06  no uv_*/mbedtls_* leak (incl. dm/src) and no OS/<stdatomic.h>/_Atomic in public headers", check_no_uv_leak),
+        ("T-RULE-07  globals prefixed g_ (incl. static) and function-local static prefixed s_", check_global_prefix),
         ("T-RULE-08  public header params annotated with dm_in/dm_out/dm_io", check_param_direction),
-        ("T-RULE-09  control-flow nesting depth <= 4 in dm / plug / src", check_nesting_depth),
-        ("T-RULE-10  mandatory {} braces on if/for/while/else in dm / plug / src", check_control_braces),
+        ("T-RULE-09  control-flow nesting depth <= 4 in dm / plug / src (.c/.h, incl. DM_*_FOREACH)", check_nesting_depth),
+        ("T-RULE-10  mandatory {} braces on if/for/while/else/DM_*_FOREACH in dm / plug / src (.c/.h)", check_control_braces),
         ("T-RULE-11  header function declarations <= 5 params", check_max_params),
         ("T-RULE-12  typedef naming suffixes (_st / _t|_h|_st / _et / _ut / _cb|_fn|_func)", check_typedef_suffixes),
         ("T-LAYER-01 5-layer dependency matrix (adapter/infra/service/link+proto/dm_scenario/dm_plug/src)", check_layers),

@@ -59,26 +59,26 @@ typedef struct dm_list_head
   dm_list_node_st stHead;
 } dm_list_st;
 
-static inline void dm_list_init(dm_in dm_list_st *pstList);
-static inline void dm_list_node_init(dm_in dm_list_node_st *pstNode);
+static inline void dm_list_init(dm_out dm_list_st *pstList);
+static inline void dm_list_node_init(dm_out dm_list_node_st *pstNode);
 static inline bool_t dm_list_is_empty(dm_in const dm_list_st *pstList);
-static inline void dm_list_add_after(dm_in dm_list_node_st *pstPrev,
-                                     dm_in dm_list_node_st *pstInst);
-static inline void dm_list_add_before(dm_in dm_list_node_st *pstNext,
-                                      dm_in dm_list_node_st *pstInst);
-static inline void dm_list_del_node(dm_in const dm_list_node_st *pstNode);
-static inline void dm_list_add_head(dm_in dm_list_st *pstList, dm_in dm_list_node_st *pstNode);
-static inline dm_list_node_st *dm_list_del_head(dm_in const dm_list_st *pstList);
-static inline void dm_list_add_tail(dm_in dm_list_st *pstList, dm_in dm_list_node_st *pstNode);
-static inline dm_list_node_st *dm_list_del_tail(dm_in const dm_list_st *pstList);
+static inline void dm_list_add_after(dm_io dm_list_node_st *pstPrev,
+                                     dm_io dm_list_node_st *pstInst);
+static inline void dm_list_add_before(dm_io dm_list_node_st *pstNext,
+                                      dm_io dm_list_node_st *pstInst);
+static inline void dm_list_del_node(dm_io dm_list_node_st *pstNode);
+static inline void dm_list_add_head(dm_io dm_list_st *pstList, dm_io dm_list_node_st *pstNode);
+static inline dm_list_node_st *dm_list_del_head(dm_io dm_list_st *pstList);
+static inline void dm_list_add_tail(dm_io dm_list_st *pstList, dm_io dm_list_node_st *pstNode);
+static inline dm_list_node_st *dm_list_del_tail(dm_io dm_list_st *pstList);
 static inline dm_list_node_st *dm_list_first(dm_in const dm_list_st *pstList);
 static inline dm_list_node_st *dm_list_last(dm_in const dm_list_st *pstList);
 static inline bool_t dm_list_is_end(dm_in const dm_list_st *pstList,
                                     dm_in const dm_list_node_st *pstNode);
-static inline void dm_list_move(dm_in dm_list_st *pstDstList, dm_in dm_list_st *pstSrcList);
+static inline void dm_list_move(dm_io dm_list_st *pstDstList, dm_io dm_list_st *pstSrcList);
 static inline dm_list_node_st *dm_list_prev(dm_in const dm_list_node_st *pstNode);
 static inline dm_list_node_st *dm_list_next(dm_in const dm_list_node_st *pstNode);
-static inline void dm_list_free_all(dm_in dm_list_st *pstList, dm_in void (*pfFree)(void *));
+static inline void dm_list_free_all(dm_io dm_list_st *pstList, dm_in void (*pfFree)(void *));
 
 #define DM_LIST_FOREACH(pstList, pstNode)                                                          \
   for ((pstNode) = (pstList)->stHead.pstNext; ((pstNode) != &((pstList)->stHead));                 \
@@ -104,20 +104,20 @@ static inline void dm_list_free_all(dm_in dm_list_st *pstList, dm_in void (*pfFr
 #define DM_LIST_LAST_ENTRY(pstList, type, member)                                                  \
   (DM_LIST_ENTRY(dm_list_last(pstList), type, member))
 
-#define DM_LIST_NEXT_ENTRY(pstList, type, member)                                                  \
-  (DM_LIST_ENTRY(dm_list_first(pstList), type, member))
+#define DM_LIST_NEXT_ENTRY(pstNode, type, member)                                                  \
+  (DM_LIST_ENTRY(dm_list_next(pstNode), type, member))
 
 #define DM_LIST_FOREACH_ENTRY(pstList, pstNode)                                                    \
   for ((pstNode) = (pstList)->stHead.pstNext; ((pstNode) != &((pstList)->stHead));                 \
        (pstNode) = dm_list_next(pstNode))
 
-static inline void dm_list_init(dm_in dm_list_st *pstList)
+static inline void dm_list_init(dm_out dm_list_st *pstList)
 {
   pstList->stHead.pstNext = &pstList->stHead;
   pstList->stHead.pstPrev = &pstList->stHead;
 }
 
-static inline void dm_list_node_init(dm_in dm_list_node_st *pstNode)
+static inline void dm_list_node_init(dm_out dm_list_node_st *pstNode)
 {
   pstNode->pstNext = (dm_list_node_st *)NULL;
   pstNode->pstPrev = (dm_list_node_st *)NULL;
@@ -128,7 +128,7 @@ static inline bool_t dm_list_is_empty(dm_in const dm_list_st *pstList)
   return (pstList->stHead.pstNext == &pstList->stHead);
 }
 
-static inline void dm_list_add_after(dm_in dm_list_node_st *pstPrev, dm_in dm_list_node_st *pstInst)
+static inline void dm_list_add_after(dm_io dm_list_node_st *pstPrev, dm_io dm_list_node_st *pstInst)
 {
   pstInst->pstPrev = pstPrev;
   pstInst->pstNext = pstPrev->pstNext;
@@ -137,8 +137,8 @@ static inline void dm_list_add_after(dm_in dm_list_node_st *pstPrev, dm_in dm_li
   return;
 }
 
-static inline void dm_list_add_before(dm_in dm_list_node_st *pstNext,
-                                      dm_in dm_list_node_st *pstInst)
+static inline void dm_list_add_before(dm_io dm_list_node_st *pstNext,
+                                      dm_io dm_list_node_st *pstInst)
 {
   pstInst->pstPrev = pstNext->pstPrev;
   pstInst->pstNext = pstNext;
@@ -147,20 +147,20 @@ static inline void dm_list_add_before(dm_in dm_list_node_st *pstNext,
   return;
 }
 
-static inline void dm_list_del_node(dm_in const dm_list_node_st *pstNode)
+static inline void dm_list_del_node(dm_io dm_list_node_st *pstNode)
 {
   pstNode->pstPrev->pstNext = pstNode->pstNext;
   pstNode->pstNext->pstPrev = pstNode->pstPrev;
   return;
 }
 
-static inline void dm_list_add_head(dm_in dm_list_st *pstList, dm_in dm_list_node_st *pstNode)
+static inline void dm_list_add_head(dm_io dm_list_st *pstList, dm_io dm_list_node_st *pstNode)
 {
   dm_list_add_after(&pstList->stHead, pstNode);
   return;
 }
 
-static inline dm_list_node_st *dm_list_del_head(dm_in const dm_list_st *pstList)
+static inline dm_list_node_st *dm_list_del_head(dm_io dm_list_st *pstList)
 {
   dm_list_node_st *pstNode = dm_list_first(pstList);
 
@@ -175,13 +175,13 @@ static inline dm_list_node_st *dm_list_del_head(dm_in const dm_list_st *pstList)
   return pstNode;
 }
 
-static inline void dm_list_add_tail(dm_in dm_list_st *pstList, dm_in dm_list_node_st *pstNode)
+static inline void dm_list_add_tail(dm_io dm_list_st *pstList, dm_io dm_list_node_st *pstNode)
 {
   dm_list_add_before(&pstList->stHead, pstNode);
   return;
 }
 
-static inline dm_list_node_st *dm_list_del_tail(dm_in const dm_list_st *pstList)
+static inline dm_list_node_st *dm_list_del_tail(dm_io dm_list_st *pstList)
 {
   dm_list_node_st *pstNode = dm_list_last(pstList);
 
@@ -241,7 +241,7 @@ static inline dm_list_node_st *dm_list_next(dm_in const dm_list_node_st *pstNode
   return (pstNode->pstNext);
 }
 
-static inline void dm_list_move(dm_in dm_list_st *pstDstList, dm_in dm_list_st *pstSrcList)
+static inline void dm_list_move(dm_io dm_list_st *pstDstList, dm_io dm_list_st *pstSrcList)
 {
   if (!dm_list_is_empty(pstSrcList))
   {
@@ -266,7 +266,7 @@ static inline void dm_list_move(dm_in dm_list_st *pstDstList, dm_in dm_list_st *
   return;
 }
 
-static inline void dm_list_free_all(dm_in dm_list_st *pstList, dm_in void (*pfFree)(void *))
+static inline void dm_list_free_all(dm_io dm_list_st *pstList, dm_in void (*pfFree)(void *))
 {
   if (!dm_list_is_empty(pstList))
   {

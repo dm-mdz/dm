@@ -78,6 +78,7 @@ static void test_list(void)
     iIdx++;
   }
   TEST_CHECK(4 == iIdx);
+  TEST_CHECK(1 == DM_LIST_NEXT_ENTRY(&astItem[0].stNode, test_item_st, stNode)->iValue);
 
   /* 安全遍历中删除偶数项 */
   DM_LIST_FOREACH_SAFE(&stList, pstNode, pstNext)
@@ -143,6 +144,25 @@ static void test_hash(void)
   TEST_CHECK(NULL == dm_hash_find(&stTable, 10u));
   TEST_CHECK(DM_SUCCESS != dm_hash_del(&stTable, 10u, test_hash_free));
   TEST_CHECK(999u == dm_hash_count(&stTable));
+
+  /* DM_HASH_FOREACH 无悬空 if/else 隐患且遍历计数准确 */
+  {
+    dm_hash_node_st *pstHNode = NULL;
+    dm_list_node_st *pstLNode = NULL;
+    uint32 u32Bkt = 0u;
+    uint32 u32Visited = 0u;
+    if (1)
+    {
+      DM_HASH_FOREACH(&stTable, pstHNode, u32Bkt, pstLNode)
+      {
+        if (NULL != pstHNode)
+        {
+          u32Visited++;
+        }
+      }
+    }
+    TEST_CHECK(999u == u32Visited);
+  }
 
   dm_hash_destroy(&stTable, test_hash_free);
   TEST_CHECK(1000 == g_iFreed);
@@ -263,6 +283,31 @@ static void test_mem(void)
     dm_mem_tag_stat(DM_MEM_TAG_INFRA_HASH, &stHash);
     TEST_CHECK(0u == stHash.u64LiveBlocks);
     TEST_CHECK(uBase == dm_mem_tag_count());
+
+    /* SLUB 批量 1024B 热页滞回 + dm_mem_trim() 全量归还验证 */
+    {
+      void *apvBatch[1000];
+      int iRound = 0;
+      int iIdx = 0;
+      for (iRound = 0; iRound < 3; iRound++)
+      {
+        for (iIdx = 0; iIdx < 1000; iIdx++)
+        {
+          apvBatch[iIdx] = dm_malloc_tag(1024u, DM_MEM_TAG_LINK_TX);
+          if (NULL != apvBatch[iIdx])
+          {
+            ((uint8 *)apvBatch[iIdx])[0] = (uint8)(iIdx & 0xFF);
+          }
+        }
+        for (iIdx = 0; iIdx < 1000; iIdx++)
+        {
+          dm_free_tag(apvBatch[iIdx]);
+        }
+      }
+      dm_mem_trim();
+      TEST_CHECK(uBase == dm_mem_tag_count());
+      TEST_CHECK(dm_mem_bad_free_count() == u64Bad0);
+    }
   }
   return;
 }

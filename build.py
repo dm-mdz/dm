@@ -343,6 +343,24 @@ def cmd_verify() -> None:
     say("verify: ALL PASSED (check + debug all + lint + test)")
 
 
+def cmd_hooks() -> None:
+    """启用仓库内置 .githooks 三检签章钩子（build + lint + check）。"""
+    hooks_dir = ROOT_DIR / ".githooks"
+    if not hooks_dir.is_dir():
+        fail(f"hooks directory not found: {hooks_dir}")
+    for name in ("pre-commit", "commit-msg", "pre-push"):
+        hp = hooks_dir / name
+        if hp.is_file():
+            try:
+                hp.chmod(hp.stat().st_mode | 0o111)
+            except OSError:
+                pass
+    rc = subprocess.run(["git", "config", "core.hooksPath", ".githooks"], cwd=str(ROOT_DIR)).returncode
+    if rc != 0:
+        fail("git config core.hooksPath .githooks failed")
+    say("hooks: installed core.hooksPath=.githooks (pre-commit + commit-msg + pre-push active)")
+
+
 def usage() -> None:
     print("""usage: python build.py <command> [target] [dmcmd]
 
@@ -360,6 +378,7 @@ def usage() -> None:
   check        run coding-style, C++20 & layer-dependency gates (22 checks)
   lint         run clang-tidy static analysis on all own handwritten .c files
   verify       run full pipeline: check -> dmcmd debug all -> lint -> test
+  hooks        install repo .githooks (build+lint+check gate stamp & waiver)
   run          build & run the demo application (dm_main)
   clean        remove the whole build/ directory
   help         show this message
@@ -409,6 +428,8 @@ def main(argv: list) -> None:
         cmd_lint()
     elif cmd == "verify":
         cmd_verify()
+    elif cmd == "hooks":
+        cmd_hooks()
     elif cmd == "run":
         cmd_run()
     elif cmd == "clean":

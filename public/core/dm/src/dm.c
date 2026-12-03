@@ -114,7 +114,7 @@ static void dm__slub_free(void *ptr)
   dm_mem_tag_free(ptr);
 }
 
-static dm__allocator_st dm__allocator = {
+static dm__allocator_st g_stAllocator = {
     dm__slub_malloc,
     dm__slub_realloc,
     dm__slub_calloc,
@@ -147,9 +147,9 @@ unsigned int dm_version_hex(void)
 
 const char *dm_version_string(void)
 {
-  static char buf[64];
-  dm__build_version_string(buf, sizeof(buf));
-  return buf;
+  static char s_acVerBuf[64];
+  dm__build_version_string(s_acVerBuf, sizeof(s_acVerBuf));
+  return s_acVerBuf;
 }
 
 int dm_hello(void)
@@ -181,7 +181,7 @@ void *dm_malloc(size_t size)
 {
   if (size > 0)
   {
-    return dm__allocator.local_malloc(size);
+    return g_stAllocator.local_malloc(size);
   }
   return NULL;
 }
@@ -189,21 +189,21 @@ void *dm_malloc(size_t size)
 void dm_free(void *ptr)
 {
   int saved_errno = errno;
-  dm__allocator.local_free(ptr);
+  g_stAllocator.local_free(ptr);
   errno = saved_errno;
   return;
 }
 
 void *dm_calloc(size_t count, size_t size)
 {
-  return dm__allocator.local_calloc(count, size);
+  return g_stAllocator.local_calloc(count, size);
 }
 
 void *dm_realloc(void *ptr, size_t size)
 {
   if (size > 0)
   {
-    return dm__allocator.local_realloc(ptr, size);
+    return g_stAllocator.local_realloc(ptr, size);
   }
   dm_free(ptr);
   return NULL;
@@ -232,10 +232,10 @@ int dm_replace_allocator(dm_malloc_func malloc_func, dm_realloc_func realloc_fun
   }
 
   dm__mem_mark_custom_allocator();
-  dm__allocator.local_malloc = malloc_func;
-  dm__allocator.local_realloc = realloc_func;
-  dm__allocator.local_calloc = calloc_func;
-  dm__allocator.local_free = free_func;
+  g_stAllocator.local_malloc = malloc_func;
+  g_stAllocator.local_realloc = realloc_func;
+  g_stAllocator.local_calloc = calloc_func;
+  g_stAllocator.local_free = free_func;
 
   return uv_replace_allocator(malloc_func, realloc_func, calloc_func, free_func);
 }

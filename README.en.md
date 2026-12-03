@@ -46,7 +46,7 @@ test/                           modular test suite (CTest auto-discovery)
   plug/                         dual-tier dm_plug tests (Tier A + Tier B 4 protocols, bg concurrency, notify & reverse REQ)
   mod/                          shared-libdm dynamic hot-load / in-flight draining reload / atomic rollback tests
   cmddm/                        real dual-process E2E (spawns dm_main + runs cmddm over TCP/UDP/IPC/mTLS, 0-disconnect reload & exit 75)
-  bld/                          22-rule static coding & 5-layer dependency gate (check_bld.py, 58 adversarial self-tests)
+  bld/                          22-rule static coding & 5-layer dependency gate (check_bld.py, 81 adversarial self-tests)
   dm-uvtest/                    selected libuv tests adapted to dm_*
 build.py                        single cross-platform build & verification entry (Python 3)
 CODING_STANDARD.md              C11 coding & 5-layer architecture standard
@@ -72,9 +72,10 @@ CODING_STANDARD.md              C11 coding & 5-layer architecture standard
 ### Build & Verify
 
 ```sh
+python3 build.py hooks                     # enable .githooks (build+lint+check gate stamp & waiver workflow)
 python3 build.py verify                    # full pipeline: 22 static gates -> Debug all (-Werror) -> clang-tidy -> CTest
 python3 build.py check                     # 22 static gates (formatting, C++20 header hygiene, 5-layer isolation)
-python3 test/bld/check_bld.py --self-test  # 58 adversarial gate self-tests
+python3 test/bld/check_bld.py --self-test  # 81 adversarial gate self-tests
 python3 build.py dmcmd release all && python3 build.py dmcmd test   # Release build & full CTest
 CMAKE_ARGS="-DDM_ENABLE_TLS=OFF" python3 build.py debug all         # build with TLS disabled
 ```

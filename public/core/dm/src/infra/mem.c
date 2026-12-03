@@ -42,7 +42,9 @@
 #define DM__TLS_CAP 32u
 #define DM__TLS_BATCH 16u
 #define DM__SHARDS 16u
-#define DM__KEEP_EMPTY 1u
+/* 每档保留至多 16 页（1 MB）空闲热页滞回，消除 1 MB 级批分配/释放的 mmap/munmap 抖动；
+ * dm_mem_trim() 会无条件冲刷并归还全部空页给操作系统。 */
+#define DM__KEEP_EMPTY 16u
 
 typedef struct dm__slab_page dm__slab_page_st;
 
