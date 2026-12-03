@@ -76,13 +76,13 @@ def fail(msg: str) -> None:
 
 
 def setup_msys2_path() -> None:
-    """Windows 下若 ninja 不可用,把 MSYS2 工具链(mingw64/usr)前置到 PATH。"""
+    """Windows 下若 ninja 不可用,把 MSYS2 工具链(ucrt64/mingw64/usr)前置到 PATH。"""
     if os.name != "nt":
         return
     if shutil.which("ninja"):
         return
     root = os.environ.get("DM_MSYS2_ROOT", "C:\\msys64")
-    for sub in ("mingw64", "usr"):
+    for sub in ("ucrt64", "mingw64", "usr"):
         d = os.path.join(root, sub, "bin")
         if os.path.isdir(d):
             os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
