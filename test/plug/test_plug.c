@@ -2,7 +2,8 @@
  ******************************************************************************
  * @file    test_plug.c
  * @brief   Wave 2 dm_plug 双方案全量测试：
- *          - 方案 A（plug.h/plug.c）：CAPWAP hlen>4、坏 flag 拒收、反向 REQ/UNSUP、NOTIFY、半包；
+ *          - 方案 A（plug.h/plug.c）：16B 复用帧 hlen>4、坏 flag 拒收、反向
+ * REQ/UNSUP、NOTIFY、半包；
  *          - 方案 B（plug_client.h/c）：TCP/UDP/IPC/TLS(mTLS+错证)、单线程 poll 与 bBgThread=1
  *            4 线程并发 request + 穿插 NOTIFY + 反向 REQ 全双工。
  ******************************************************************************
@@ -150,8 +151,8 @@ static void test_tier_a_protocol(void)
   dm_frame_head_st stHead;
   size_t uI = 0u;
 
-  TEST_CASE(
-      "Tier A (plug.h/c): CAPWAP hlen=6 skip, 0-subhdr RESP, reverse REQ/UNSUP, NOTIFY, bad flag");
+  TEST_CASE("Tier A (plug.h/c): 16B frame hlen=6 skip, 0-subhdr RESP, reverse REQ/UNSUP, NOTIFY, "
+            "bad flag");
 
   /* 1) 未设 pfOnReq -> 收到反向 REQ 自动快回 DM_PLUG_ERR_UNSUP */
   memset(&stH, 0, sizeof(stH));

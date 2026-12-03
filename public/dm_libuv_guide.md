@@ -1,5 +1,7 @@
 # dm 适配 libuv 函数使用说明
 
+> **Language**: 中文 | [English](dm_libuv_guide.en.md)
+
 > 简体中文 | 按 linux 手册(man page)风格组织的公开 API 参考。
 >
 > 约定:所有 `dm_*` 函数成功返回 `0`(`DM_SUCCESS`),失败返回负错误码;

@@ -1,5 +1,7 @@
 # cmddm — DM 独立运维控制终端
 
+> **Language**: **中文** | [English](README.en.md)
+
 `cmddm` 是运行中的 DM 守护进程（`dm_main`）的**独立纯客户端命令行终端**，不承载服务端监听，也不链接 `libdm`（仅静态链接 `dm_plug_full_static`）。
 
 ```text

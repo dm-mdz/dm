@@ -1,11 +1,13 @@
 # plug — 外部插件客户端与独立运维终端
 
+> **Language**: **中文** | [English](README.en.md)
+
 `public/plug/` 是 DM 系统的**外部客户端侧交付件**，与核心库 `libdm` 严格隔离（**0 `libdm` 链接依赖**），通过零依赖契约头文件 `<dm/frame.h>`、`<dm/tlv.h>`、`<dm/sys_proto.h>` 与运行中的 `dm_main` 通信。
 
 ```text
 public/plug/
   dm_plug/                      # 双方案插件客户端库（严禁链接 libdm）
-    include/plug.h              #   方案 A：纯 libc 全双工协议引擎 API（CAPWAP 16B 帧）
+    include/plug.h              #   方案 A：纯 libc 全双工协议引擎 API（16B 可扩展复用帧）
     include/plug_client.h       #   方案 B：4 协议完整客户端 API（Opaque Pointer，0 uv/mbedtls 泄露）
     src/plug.c                  #   方案 A 实现：16B 封帧/切帧、64 槽 O(1) 代次路由、三路分发
     src/plug_client.c           #   方案 B 实现：libuv + 可选 mbedTLS，支持单线程 / 后台 IO 线程

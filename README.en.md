@@ -1,6 +1,6 @@
 # dm
 
-> [简体中文](README.md) | **English** | [Coding & Architecture Standard](CODING_STANDARD.md)
+> [简体中文](README.md) | **English** | [Coding & Architecture Standard](CODING_STANDARD.en.md) | [CLI Manual](doc/cmddm.en.md)
 
 A minimal, high-performance, cross-platform (macOS / Linux / Windows) C11 service framework. The core library `dm` isolates unmodified [libuv](public/core/libuv) and [mbedTLS v3.6.8](public/core/mbedtls) submodules behind a strict five-layer architecture:
 **adapter** / **infra** (`mem`/`log`/`tlv`/`hash`/`list`/`frame`) / **service** (`gather`) / **link** (`TCP`/`UDP`/`IPC`/`TLS 1.2+1.3 mTLS`) / **scenario** (built-in pure-TLV system scene + `dm_mod` dynamic hot-reload).
@@ -18,7 +18,7 @@ public/                         CMake source root (build entry)
       include/
         dm.h                    main entry (errno map, allocator proxy, dm_main)
         dm/adapter.h            auto-generated adapter: 319 dm_* pass-throughs
-        dm/frame.h              CAPWAP-style 16B multiplexed frame header (REQ / RESP / NOTIFY)
+        dm/frame.h              16B extensible multiplexed frame header (REQ / RESP / NOTIFY)
         dm/tlv.h                zero-dep bounded TLV codec; type/list/hash/mem/log/errno/version alongside
         dm/sys_proto.h          zero-dep 6 built-in system opcodes & TLV tags (shared by dm & cmddm)
         dm/gather.h             generic N:1 result gatherer (ONCE/WINDOW, single shared timer)
@@ -42,11 +42,11 @@ src/                            daemon deliverable dm_main (links shared libdm f
   main.c                        forwards to dm_main(); app code extends src/service/ and src/scenario/
 test/                           modular test suite (CTest auto-discovery)
   dmlib/                        infra + gather tests (list / hash / mem / tlv / log / gather)
-  link/                         full-stack link tests (CAPWAP framing / route tx / TCP / UDP / IPC / TLS mTLS / sys_scene)
+  link/                         full-stack link tests (16B framing / route tx / TCP / UDP / IPC / TLS mTLS / sys_scene)
   plug/                         dual-tier dm_plug tests (Tier A + Tier B 4 protocols, bg concurrency, notify & reverse REQ)
   mod/                          shared-libdm dynamic hot-load / in-flight draining reload / atomic rollback tests
   cmddm/                        real dual-process E2E (spawns dm_main + runs cmddm over TCP/UDP/IPC/mTLS, 0-disconnect reload & exit 75)
-  bld/                          22-rule static coding & 5-layer dependency gate (check_bld.py, 52 adversarial self-tests)
+  bld/                          22-rule static coding & 5-layer dependency gate (check_bld.py, 58 adversarial self-tests)
   dm-uvtest/                    selected libuv tests adapted to dm_*
 build.py                        single cross-platform build & verification entry (Python 3)
 CODING_STANDARD.md              C11 coding & 5-layer architecture standard
@@ -54,7 +54,7 @@ CODING_STANDARD.md              C11 coding & 5-layer architecture standard
 
 ## Key Capabilities
 
-1. **CAPWAP 16B Multiplexed Framing + 4 Orthogonal Transport Plugins**:
+1. **16B Extensible Multiplexed Framing + 4 Orthogonal Transport Plugins**:
    - `dm/frame.h` defines a 16-byte big-endian header (`magic 0xD44D`, `ver:4|hlen:4`, `type:3|flag:5`, 8B union metadata, `u32Len`) supporting full-duplex `REQ(1)` / `RESP(2)` / `NOTIFY(3)` multiplexing on one connection, forward-compatible `hlen*4` header skip, and strict rejection of unsupported flags.
    - `src/link/proto/` implements 4 independent orthogonal transport plugins — **`TCP(1)` / `UDP(2)` / `IPC(3)` / `TLS(5)`** (TLS 1.2/1.3, 1-way & mutual mTLS, 5s anti-Slowloris handshake timeout, live hot cert reload with 0 UAF, key zeroization). `dm_link` is symmetric peer-to-peer (`listen` + `dial`) with cross-protocol 1:N `dm_link_publish`.
 2. **Generic `dm_gather` Fan-in Service**:
@@ -96,8 +96,10 @@ CMAKE_ARGS="-DDM_ENABLE_TLS=OFF" python3 build.py debug all         # build with
 
 ## Documentation & License
 
-- **CLI Manual (`cmddm`)**: [doc/cmddm.md](doc/cmddm.md)
-- **Coding & Architecture Standard**: [CODING_STANDARD.md](CODING_STANDARD.md)
+- **CLI Manual (`cmddm`)**: [doc/cmddm.en.md](doc/cmddm.en.md) ([中文](doc/cmddm.md))
+- **Coding & Architecture Standard**: [CODING_STANDARD.en.md](CODING_STANDARD.en.md) ([中文](CODING_STANDARD.md))
+- **Plugin SDK & CLI Docs**: [public/plug/README.en.md](public/plug/README.en.md) ([中文](public/plug/README.md))
+- **libuv Adapter Guide**: [public/dm_libuv_guide.en.md](public/dm_libuv_guide.en.md) ([中文](public/dm_libuv_guide.md))
 - **License**: [Apache License 2.0](LICENSE) (third-party attributions in [NOTICE](NOTICE); security policy in [SECURITY.md](SECURITY.md))
 - **Unmodified Third-Party Submodules**: `public/core/libuv/` (MIT) and `public/core/mbedtls/` (Apache-2.0) are compiled in place with zero upstream modifications. After a `libuv` upgrade, run `node tools/gen_dm_adapters.js` (normal builds require no Node).
 - **Hygiene & Gates**: UTF-8 (no BOM) + LF line endings throughout; all own targets build with `-Wall -Wextra -Werror` and `.clang-tidy` (`WarningsAsErrors: '*'`), and all public headers pass `-std=c++20 -Wall -Wextra -Werror`.

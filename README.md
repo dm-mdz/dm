@@ -1,6 +1,6 @@
 # dm
 
-> **简体中文** | [English](README.en.md) | [编码与架构规范](CODING_STANDARD.md)
+> **简体中文** | [English](README.en.md) | [编码与架构规范](CODING_STANDARD.md) | [命令行手册](doc/cmddm.md)
 
 一个极简、高性能、跨平台（macOS / Linux / Windows）的 C11 服务框架。核心库 `dm` 将 [libuv](public/core/libuv) 与 [mbedTLS v3.6.8](public/core/mbedtls) 完全隔离于应用之外（均以**未修改**原位子模块集成），严格按五层架构组织：
 **adapter 适配层** / **infra 基础层**（mem/log/tlv/hash/list/frame） / **service 通用服务层**（gather） / **link 通信层**（TCP/UDP/IPC/TLS 1.2+1.3 mTLS） / **scenario 场景层**（含内置纯 TLV 系统场景与 `dm_mod` 动态热插拔）。
@@ -18,7 +18,7 @@ public/                         CMake 源码根（构建入口）
       include/
         dm.h                    总入口（含错误码表、分配器代理、dm_main）
         dm/adapter.h            适配层（自动生成）：319 个 dm_* 直通封装
-        dm/frame.h              CAPWAP 风格 16B 多路复用帧头（REQ / RESP / NOTIFY）
+        dm/frame.h              16B 可扩展多路复用帧头（REQ / RESP / NOTIFY）
         dm/tlv.h                零依赖有界 TLV 编解码；同目录含 type/list/hash/mem/log/errno/version
         dm/sys_proto.h          零依赖 6 个内置系统场景操作号与 TLV Tag（dm 与 cmddm 共用）
         dm/gather.h             通用 N:1 结果汇聚原语（ONCE/WINDOW，共享单定时器）
@@ -42,11 +42,11 @@ src/                            守护进程交付件 dm_main（动态链接共�
   main.c                        转调 dm_main()；业务按规范扩展 src/service/ 与 src/scenario/
 test/                           模块化测试套件（CTest 自动发现）
   dmlib/                        基础层 + gather 汇聚测试（list / hash / mem / tlv / log / gather）
-  link/                         通信层全栈测试（CAPWAP 帧 / 路由事务 / TCP / UDP / IPC / TLS mTLS / sys_scene）
+  link/                         通信层全栈测试（16B 复用帧 / 路由事务 / TCP / UDP / IPC / TLS mTLS / sys_scene）
   plug/                         双档 dm_plug 测试（方案 A 纯引擎 + 方案 B 四协议 & 后台并发/反向请求/推送）
   mod/                          动态业务模块共享 libdm 热加载 / 在途排空热替换 / 失败原子回滚测试
   cmddm/                        真实双进程端到端测试（拉起 dm_main + 运行 cmddm 测四协议 / 0断连热替换 / 冷重启退出码75）
-  bld/                          22 项静态规范与五层依赖门禁（check_bld.py，含 52 项对抗自测）
+  bld/                          22 项静态规范与五层依赖门禁（check_bld.py，含 58 项对抗自测）
   dm-uvtest/                    适配为 dm_* 的 libuv 核心回归测试
 build.py                        跨平台唯一构建与验证脚本（Python 3）
 CODING_STANDARD.md              C11 极简编码与五层架构规范（人类与 AI 共用正本）
@@ -54,7 +54,7 @@ CODING_STANDARD.md              C11 极简编码与五层架构规范（人类�
 
 ## 核心特性
 
-1. **CAPWAP 16B 多路复用帧 + 四协议正交插件**：
+1. **16B 可扩展多路复用帧 + 四协议正交插件**：
    - `dm/frame.h` 定义 16 字节大端帧头（`magic 0xD44D` + `ver:4|hlen:4` + `type:3|flag:5` + 8B 联合元数据 + `u32Len`），天然支持 `REQ(1)` / `RESP(2)` / `NOTIFY(3)` 同连接双向复用，扩展头按 `hlen*4` 自动兼容，未定义标志位严格拒收。
    - `src/link/proto/` 按“1 种底层机制 = 1 个独立插件”内置 **`TCP(1)` / `UDP(2)` / `IPC(3)` / `TLS(5)`**（TLS 1.2/1.3、单向/双向 mTLS、5s 防 Slowloris 握手超时、热换证书零 UAF、私钥擦零）；`dm_link` 本身对等全双工（既是服务端也可主动 `dm_link_dial` 连其他 DM 节点），支持 1:N 跨协议 `dm_link_publish`。
 2. **通用汇聚服务 `dm_gather`**：
@@ -96,8 +96,10 @@ CMAKE_ARGS="-DDM_ENABLE_TLS=OFF" python3 build.py debug all         # 无 TLS �
 
 ## 文档与许可
 
-- **命令行运维手册**：[doc/cmddm.md](doc/cmddm.md)
-- **编码与五层架构规范**：[CODING_STANDARD.md](CODING_STANDARD.md)
+- **命令行运维手册**：[doc/cmddm.md](doc/cmddm.md)（[English](doc/cmddm.en.md)）
+- **编码与五层架构规范**：[CODING_STANDARD.md](CODING_STANDARD.md)（[English](CODING_STANDARD.en.md)）
+- **外围插件与终端文档**：[public/plug/README.md](public/plug/README.md)（[English](public/plug/README.en.md)）
+- **libuv 适配开发指南**：[public/dm_libuv_guide.md](public/dm_libuv_guide.md)（[English](public/dm_libuv_guide.en.md)）
 - **开源许可**：[Apache License 2.0](LICENSE)（第三方声明见 [NOTICE](NOTICE)，安全说明见 [SECURITY.md](SECURITY.md)）
 - **第三方零修改**：`public/core/libuv/`（MIT）与 `public/core/mbedtls/`（Apache-2.0）均原位子模块编译，不改上游源码；升级 `libuv` 后运行 `node tools/gen_dm_adapters.js` 即可重新生成适配层（正常构建无需 Node）。
 - **编码与质检**：全仓统一 UTF-8（无 BOM）+ LF 行尾；所有自有目标开启 `-Wall -Wextra -Werror` 与 `.clang-tidy`（`WarningsAsErrors: '*'`），公共头强制通过 `-std=c++20 -Wall -Wextra -Werror` 卫生校验。

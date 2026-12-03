@@ -1,5 +1,7 @@
 # `cmddm` 命令行运维手册
 
+> **Language**: **中文** | [English](cmddm.en.md)
+
 `cmddm` 是 DM 框架的独立纯客户端控制终端（零 `libdm` 依赖，链接 `libdm_plug_full_static`），支持通过 **TCP / UDP / IPC / TLS（含双向 mTLS）** 四种协议连接运行中的 `dm_main` 进程，提供**单条脚本执行**与**交互式 REPL（`dm> `）**两种工作模式。
 
 ---

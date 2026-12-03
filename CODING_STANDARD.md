@@ -1,5 +1,7 @@
 # DM 框架 C11 编码与五层架构规范（人类与 AI 共用正本）
 
+> **Language**: 中文 | [English](CODING_STANDARD.en.md)
+
 > 本文档是 DM 精简高性能 C11 框架的唯一工程规范正本。所有代码提交前必须通过 `python3 build.py verify`（串联 **22 项静态门禁 + `-Wall -Wextra -Werror` 强告警编译 + `.clang-tidy` 深度静态分析 + CTest 全量测试**），凡能机器拦截的规则全部固化为自动质检，绝不靠口头自觉。
 
 ---

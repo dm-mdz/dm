@@ -1,7 +1,7 @@
 /**
  ******************************************************************************
  * @file    test_link.c
- * @brief   Wave 1 通信内核全量测试（CAPWAP 16B 帧头/hlen>4/flag 拒收、路由事务回滚、
+ * @brief   Wave 1 通信内核全量测试（16B 复用帧头/hlen>4/flag 拒收、路由事务回滚、
  *          TCP/UDP/IPC/TLS+mTLS+错证拒收+证书热更新、DM↔DM 双向、1:N 跨协议广播与系统场景）。
  ******************************************************************************
  */
@@ -86,14 +86,14 @@ static void test__watchdog_stop(void)
   return;
 }
 
-/* ============================ 1. CAPWAP 16B 帧头 ============================ */
+/* ============================ 1. 16B 复用帧头 ============================ */
 static void test_frame_header(void)
 {
   uint8 au8[DM_FRAME_HEAD];
   dm_frame_head_st stIn;
   dm_frame_head_st stOut;
 
-  TEST_CASE("frame.h: CAPWAP 16B REQ/RESP/NOTIFY, hlen>4, reject bad ver/hlen/type/flag");
+  TEST_CASE("frame.h: 16B multiplexed REQ/RESP/NOTIFY, hlen>4, reject bad ver/hlen/type/flag");
 
   /* REQ */
   memset(&stIn, 0, sizeof(stIn));
