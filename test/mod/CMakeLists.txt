@@ -37,6 +37,12 @@ add_dependencies(test_mod mod_demo_v1 mod_demo_v2 mod_demo_bad_abi mod_demo_fail
 dm_enable_strict_warnings(test_mod)
 
 if(WIN32)
-  set_tests_properties(test_mod PROPERTIES
-    ENVIRONMENT "PATH=$<TARGET_FILE_DIR:dm>;$ENV{PATH}")
+  if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.22")
+    set_tests_properties(test_mod PROPERTIES
+      ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:dm>")
+  else()
+    string(REPLACE ";" "\\;" _dm_escaped_path "$ENV{PATH}")
+    set_tests_properties(test_mod PROPERTIES
+      ENVIRONMENT "PATH=$<TARGET_FILE_DIR:dm>\\;${_dm_escaped_path}")
+  endif()
 endif()

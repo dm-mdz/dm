@@ -431,7 +431,8 @@ void dm_log_write(dm_in const dm_log_loc_st *pstLoc, dm_in const char *pcFmt, ..
   /* 未初始化时:直出 stderr,不走文件与控制台开关 */
   if (!g_iInited)
   {
-    fwrite(acLine, 1u, (size_t)iLen, stderr);
+    size_t uWr = fwrite(acLine, 1u, (size_t)iLen, stderr);
+    (void)uWr;
     fflush(stderr);
     dm__log_unlock();
     return;
@@ -440,7 +441,8 @@ void dm_log_write(dm_in const dm_log_loc_st *pstLoc, dm_in const char *pcFmt, ..
   /* 控制台统一写 stderr,避免污染业务 stdout 管道 */
   if (g_iConsole)
   {
-    fwrite(acLine, 1u, (size_t)iLen, stderr);
+    size_t uWr = fwrite(acLine, 1u, (size_t)iLen, stderr);
+    (void)uWr;
     if (g_iFlush)
     {
       fflush(stderr);
@@ -456,7 +458,8 @@ void dm_log_write(dm_in const dm_log_loc_st *pstLoc, dm_in const char *pcFmt, ..
     }
     if (NULL != g_fp)
     {
-      fwrite(acLine, 1u, (size_t)iLen, g_fp);
+      size_t uWr = fwrite(acLine, 1u, (size_t)iLen, g_fp);
+      (void)uWr;
       g_u64CurSize += (uint64)iLen;
       if (g_iFlush)
       {

@@ -583,13 +583,19 @@ static void test__pub_on_conn(dm_in dm_link_conn_ev_et eEv, dm_in dm_conn_id_t u
 static void test_ipc_and_cross_proto_publish(void)
 {
   static int s_iMark = 1;
-  char acTmp[256] = {0};
   char acSock[320] = {0};
-  size_t uTmpLen = sizeof(acTmp);
 
   TEST_CASE("TCP + IPC + UDP: 1:N cross-protocol dm_link_publish(topic=0x2001)");
-  TEST_CHECK(0 == dm_os_tmpdir(acTmp, &uTmpLen));
-  (void)snprintf(acSock, sizeof(acSock), "%s/dm_test_ipc_%d.sock", acTmp, (int)dm_os_getpid());
+#if defined(_WIN32)
+  (void)snprintf(acSock, sizeof(acSock), "\\\\.\\pipe\\dm_test_ipc_%d", (int)dm_os_getpid());
+#else
+  {
+    char acTmp[256] = {0};
+    size_t uTmpLen = sizeof(acTmp);
+    TEST_CHECK(0 == dm_os_tmpdir(acTmp, &uTmpLen));
+    (void)snprintf(acSock, sizeof(acSock), "%s/dm_test_ipc_%d.sock", acTmp, (int)dm_os_getpid());
+  }
+#endif
 
   g_iPubSubCount = 0;
   g_iPubRecvCount = 0;
@@ -703,9 +709,9 @@ typedef struct test_tls_ctx
   int iHotOldConnOk;
   int iHotNewConnOk;
   int iBadCertRejected;
-  char acCert2[320];
-  char acKey2[320];
-  char acCa[320];
+  char acCert2[384];
+  char acKey2[384];
+  char acCa[384];
 } test_tls_ctx_st;
 
 static test_tls_ctx_st g_stTls;
@@ -834,14 +840,51 @@ static void test__tls_bad_on_conn(dm_in dm_link_conn_ev_et eEv, dm_in dm_conn_id
 
 static int test__tls_gen_certs(dm_in const char *pcDir)
 {
+  dm_fs_st stFs;
+  char acExt[384];
   char acCmd[2048];
+  FILE *fp = NULL;
+  int iMkRc = 0;
   int iRc = 0;
 
+  memset(&stFs, 0, sizeof(stFs));
+  iMkRc = dm_fs_mkdir(NULL, &stFs, pcDir, 0700, NULL);
+  dm_fs_req_cleanup(&stFs);
+  if ((0 != iMkRc) && (DM_EEXIST != iMkRc))
+  {
+    return -1;
+  }
+
+  (void)snprintf(acExt, sizeof(acExt), "%s/ext.cnf", pcDir);
+  fp = fopen(acExt, "wb");
+  if (NULL == fp)
+  {
+    return -1;
+  }
+  (void)fputs("subjectAltName=DNS:localhost,IP:127.0.0.1\n", fp);
+  (void)fclose(fp);
+
+#if defined(_WIN32)
   (void)snprintf(acCmd, sizeof(acCmd),
-                 "mkdir -p '%s' && cd '%s' && "
+                 "cd /d \"%s\" && "
+                 "openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.pem "
+                 "  -days 1 -subj \"/CN=DM-Test-CA\" >nul 2>&1 && "
+                 "openssl req -newkey rsa:2048 -nodes -keyout leaf1.key -out leaf1.csr "
+                 "  -subj \"/CN=localhost\" >nul 2>&1 && "
+                 "openssl x509 -req -in leaf1.csr -CA ca.pem -CAkey ca.key "
+                 "  -CAcreateserial -out leaf1.pem -days 1 -extfile ext.cnf >nul 2>&1 && "
+                 "openssl req -newkey rsa:2048 -nodes -keyout leaf2.key -out leaf2.csr "
+                 "  -subj \"/CN=localhost\" >nul 2>&1 && "
+                 "openssl x509 -req -in leaf2.csr -CA ca.pem -CAkey ca.key "
+                 "  -CAcreateserial -out leaf2.pem -days 1 -extfile ext.cnf >nul 2>&1 && "
+                 "openssl req -x509 -newkey rsa:2048 -nodes -keyout bad.key -out bad.pem "
+                 "  -days 1 -subj \"/CN=evil\" >nul 2>&1",
+                 pcDir);
+#else
+  (void)snprintf(acCmd, sizeof(acCmd),
+                 "cd '%s' && "
                  "openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.pem "
                  "  -days 1 -subj '/CN=DM-Test-CA' >/dev/null 2>&1 && "
-                 "printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\\n' > ext.cnf && "
                  "openssl req -newkey rsa:2048 -nodes -keyout leaf1.key -out leaf1.csr "
                  "  -subj '/CN=localhost' >/dev/null 2>&1 && "
                  "openssl x509 -req -in leaf1.csr -CA ca.pem -CAkey ca.key "
@@ -852,9 +895,25 @@ static int test__tls_gen_certs(dm_in const char *pcDir)
                  "  -CAcreateserial -out leaf2.pem -days 1 -extfile ext.cnf >/dev/null 2>&1 && "
                  "openssl req -x509 -newkey rsa:2048 -nodes -keyout bad.key -out bad.pem "
                  "  -days 1 -subj '/CN=evil' >/dev/null 2>&1",
-                 pcDir, pcDir);
+                 pcDir);
+#endif
   iRc = system(acCmd);
   return (0 == iRc) ? 0 : -1;
+}
+
+static void test__tls_rmdir_rf(dm_in const char *pcDir)
+{
+  char acRm[400] = {0};
+  int iRmRc = 0;
+
+#if defined(_WIN32)
+  (void)snprintf(acRm, sizeof(acRm), "rmdir /s /q \"%s\" >nul 2>&1", pcDir);
+#else
+  (void)snprintf(acRm, sizeof(acRm), "rm -rf '%s'", pcDir);
+#endif
+  iRmRc = system(acRm);
+  (void)iRmRc;
+  return;
 }
 
 static void test_tls_mtls_and_hot_reload(void)
@@ -862,11 +921,10 @@ static void test_tls_mtls_and_hot_reload(void)
   static int s_iMark1 = 1;
   char acTmp[256] = {0};
   char acDir[320] = {0};
-  char acCert1[320] = {0};
-  char acKey1[320] = {0};
-  char acBadCert[320] = {0};
-  char acBadKey[320] = {0};
-  char acRm[400] = {0};
+  char acCert1[384] = {0};
+  char acKey1[384] = {0};
+  char acBadCert[384] = {0};
+  char acBadKey[384] = {0};
   size_t uTmpLen = sizeof(acTmp);
   dm_link_tls_opt_st stOpt;
   dm_link_stats_st stStats;
@@ -925,8 +983,7 @@ static void test_tls_mtls_and_hot_reload(void)
   dm_link_stats_get(&stStats);
   TEST_CHECK((0 == g_iTimedOut) && (1 == g_stTls.iBadCertRejected) && (stStats.u64WireErrs >= 1u));
 
-  (void)snprintf(acRm, sizeof(acRm), "rm -rf '%s'", acDir);
-  (void)system(acRm);
+  test__tls_rmdir_rf(acDir);
   return;
 }
 #endif /* DM_ENABLE_TLS */

@@ -24,6 +24,7 @@
 #include <stdarg.h> /* dm_loop_configure 用 va_list */
 #include <stdio.h>
 #include <stdlib.h> /* getenv / strtol */
+#include <string.h> /* memset */
 
 #define DM__DEFAULT_LISTEN_PORT 37373
 #define DM__DRAIN_FLUSH_DELAY_MS 10u

@@ -116,6 +116,7 @@ static int test__run_capture(const char *pcCmd, char *pcOut, size_t uCap)
 #endif
 }
 
+#if !defined(_WIN32)
 static int test__gen_certs(const char *pcDir)
 {
   char acCmd[2048];
@@ -137,26 +138,25 @@ static int test__gen_certs(const char *pcDir)
                  pcDir, pcDir);
   return (0 == system(acCmd)) ? 0 : -1;
 }
+#endif
 
 int main(void)
 {
-  char acDir[256];
-  char acIpc[320];
-  char acCmd[1024];
+  char acCmd[2048];
   char acOut[4096];
-  int iRc = 0;
 
   setvbuf(stdout, NULL, _IONBF, 0);
   printf("==== cmddm dual-process E2E tests (Wave 2) ====\n");
 
 #if defined(_WIN32)
-  (void)snprintf(acDir, sizeof(acDir), "dm_cmddm_e2e_%d", (int)_getpid());
-  (void)snprintf(acIpc, sizeof(acIpc), "\\\\.\\pipe\\dm_cmddm_e2e_%d", (int)_getpid());
   TEST_CASE("cmddm local help (Windows basic)");
   (void)snprintf(acCmd, sizeof(acCmd), "\"%s\" help", CMDDM_BIN);
   TEST_CHECK(0 == test__run_capture(acCmd, acOut, sizeof(acOut)));
   TEST_CHECK(NULL != strstr(acOut, "shutdown"));
 #else
+  char acDir[256];
+  char acIpc[320];
+  int iRc = 0;
   pid_t iChild = -1;
   int iWaitTry = 0;
   int iChildStatus = 0;
@@ -178,25 +178,27 @@ int main(void)
   if (0 == iChild)
   {
     char acPort[16];
-    char acTlsPort[16];
-    char acCert[320];
-    char acKey[320];
-    char acCa[320];
 
     (void)snprintf(acPort, sizeof(acPort), "%d", TEST_CMDDM_PORT);
-    (void)snprintf(acTlsPort, sizeof(acTlsPort), "%d", TEST_CMDDM_TLS_PORT);
-    (void)snprintf(acCert, sizeof(acCert), "%s/srv.pem", acDir);
-    (void)snprintf(acKey, sizeof(acKey), "%s/srv.key", acDir);
-    (void)snprintf(acCa, sizeof(acCa), "%s/ca.pem", acDir);
-
     (void)setenv("DM_LISTEN_PORT", acPort, 1);
     (void)setenv("DM_IPC_PATH", acIpc, 1);
 #ifdef DM_ENABLE_TLS
-    (void)setenv("DM_TLS_PORT", acTlsPort, 1);
-    (void)setenv("DM_TLS_CERT", acCert, 1);
-    (void)setenv("DM_TLS_KEY", acKey, 1);
-    (void)setenv("DM_TLS_CA", acCa, 1);
-    (void)setenv("DM_TLS_VERIFY", "1", 1);
+    {
+      char acTlsPort[16];
+      char acCert[320];
+      char acKey[320];
+      char acCa[320];
+
+      (void)snprintf(acTlsPort, sizeof(acTlsPort), "%d", TEST_CMDDM_TLS_PORT);
+      (void)snprintf(acCert, sizeof(acCert), "%s/srv.pem", acDir);
+      (void)snprintf(acKey, sizeof(acKey), "%s/srv.key", acDir);
+      (void)snprintf(acCa, sizeof(acCa), "%s/ca.pem", acDir);
+      (void)setenv("DM_TLS_PORT", acTlsPort, 1);
+      (void)setenv("DM_TLS_CERT", acCert, 1);
+      (void)setenv("DM_TLS_KEY", acKey, 1);
+      (void)setenv("DM_TLS_CA", acCa, 1);
+      (void)setenv("DM_TLS_VERIFY", "1", 1);
+    }
 #endif
     execl(DM_MAIN_BIN, DM_MAIN_BIN, (char *)NULL);
     _exit(127);
@@ -344,7 +346,8 @@ int main(void)
   }
 
   (void)snprintf(acCmd, sizeof(acCmd), "rm -rf '%s'", acDir);
-  (void)system(acCmd);
+  iRc = system(acCmd);
+  (void)iRc;
 #endif
 
   printf("==== %d passed, %d failed ====\n", g_iPass, g_iFail);

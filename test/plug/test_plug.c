@@ -272,10 +272,10 @@ static void test_tier_a_protocol(void)
 
 typedef struct test_srv_cfg
 {
-  char acIpcPath[320];
-  char acCa[320];
-  char acSrvCert[320];
-  char acSrvKey[320];
+  char acIpcPath[384];
+  char acCa[384];
+  char acSrvCert[384];
+  char acSrvKey[384];
   dm_mutex_t stLock;
   dm_cond_t stCond;
   int iReady;
@@ -500,14 +500,69 @@ static void test__bg_worker(dm_io void *pvArg)
   return;
 }
 
+static int test__mkdir_one(dm_in const char *pcDir)
+{
+  dm_fs_st stFs;
+  int iMkRc = 0;
+
+  memset(&stFs, 0, sizeof(stFs));
+  iMkRc = dm_fs_mkdir(NULL, &stFs, pcDir, 0700, NULL);
+  dm_fs_req_cleanup(&stFs);
+  return ((0 == iMkRc) || (DM_EEXIST == iMkRc)) ? 0 : -1;
+}
+
+static void test__rmdir_rf(dm_in const char *pcDir)
+{
+  char acRm[400] = {0};
+  int iRmRc = 0;
+
+#if defined(_WIN32)
+  (void)snprintf(acRm, sizeof(acRm), "rmdir /s /q \"%s\" >nul 2>&1", pcDir);
+#else
+  (void)snprintf(acRm, sizeof(acRm), "rm -rf '%s'", pcDir);
+#endif
+  iRmRc = system(acRm);
+  (void)iRmRc;
+  return;
+}
+
+#ifdef DM_ENABLE_TLS
 static int test__gen_tls_certs(dm_in const char *pcDir)
 {
+  char acExt[384];
   char acCmd[2048];
+  FILE *fp = NULL;
+
+  (void)snprintf(acExt, sizeof(acExt), "%s/ext.cnf", pcDir);
+  fp = fopen(acExt, "wb");
+  if (NULL == fp)
+  {
+    return -1;
+  }
+  (void)fputs("subjectAltName=DNS:localhost,IP:127.0.0.1\n", fp);
+  (void)fclose(fp);
+
+#if defined(_WIN32)
   (void)snprintf(acCmd, sizeof(acCmd),
-                 "mkdir -p '%s' && cd '%s' && "
+                 "cd /d \"%s\" && "
+                 "openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.pem "
+                 "  -days 1 -subj \"/CN=DM-Plug-CA\" >nul 2>&1 && "
+                 "openssl req -newkey rsa:2048 -nodes -keyout srv.key -out srv.csr "
+                 "  -subj \"/CN=localhost\" >nul 2>&1 && "
+                 "openssl x509 -req -in srv.csr -CA ca.pem -CAkey ca.key "
+                 "  -CAcreateserial -out srv.pem -days 1 -extfile ext.cnf >nul 2>&1 && "
+                 "openssl req -newkey rsa:2048 -nodes -keyout cli.key -out cli.csr "
+                 "  -subj \"/CN=plug-cli\" >nul 2>&1 && "
+                 "openssl x509 -req -in cli.csr -CA ca.pem -CAkey ca.key "
+                 "  -CAcreateserial -out cli.pem -days 1 >nul 2>&1 && "
+                 "openssl req -x509 -newkey rsa:2048 -nodes -keyout bad.key -out bad.pem "
+                 "  -days 1 -subj \"/CN=evil\" >nul 2>&1",
+                 pcDir);
+#else
+  (void)snprintf(acCmd, sizeof(acCmd),
+                 "cd '%s' && "
                  "openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.pem "
                  "  -days 1 -subj '/CN=DM-Plug-CA' >/dev/null 2>&1 && "
-                 "printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\\n' > ext.cnf && "
                  "openssl req -newkey rsa:2048 -nodes -keyout srv.key -out srv.csr "
                  "  -subj '/CN=localhost' >/dev/null 2>&1 && "
                  "openssl x509 -req -in srv.csr -CA ca.pem -CAkey ca.key "
@@ -518,9 +573,11 @@ static int test__gen_tls_certs(dm_in const char *pcDir)
                  "  -CAcreateserial -out cli.pem -days 1 >/dev/null 2>&1 && "
                  "openssl req -x509 -newkey rsa:2048 -nodes -keyout bad.key -out bad.pem "
                  "  -days 1 -subj '/CN=evil' >/dev/null 2>&1",
-                 pcDir, pcDir);
+                 pcDir);
+#endif
   return (0 == system(acCmd)) ? 0 : -1;
 }
+#endif
 
 static void test__bg_hold_worker(dm_io void *pvArg)
 {
@@ -587,11 +644,12 @@ static void test_tier_b_four_protos_and_bg_thread(void)
 {
   char acTmp[256] = {0};
   char acDir[320] = {0};
-  char acCliCert[320] = {0};
-  char acCliKey[320] = {0};
-  char acBadCert[320] = {0};
-  char acBadKey[320] = {0};
-  char acRm[400] = {0};
+#ifdef DM_ENABLE_TLS
+  char acCliCert[384] = {0};
+  char acCliKey[384] = {0};
+  char acBadCert[384] = {0};
+  char acBadKey[384] = {0};
+#endif
   size_t uTmpLen = sizeof(acTmp);
   dm_thread_t stSrvTh;
   dm_plug_client_opt_st stOpt;
@@ -606,7 +664,14 @@ static void test_tier_b_four_protos_and_bg_thread(void)
   TEST_CHECK(0 == dm_os_tmpdir(acTmp, &uTmpLen));
   (void)snprintf(acDir, sizeof(acDir), "%s/dm_plug_test_%d", acTmp, (int)dm_os_getpid());
   memset(&g_stSrv, 0, sizeof(g_stSrv));
+  TEST_CHECK(0 == test__mkdir_one(acDir));
+#if defined(_WIN32)
+  (void)snprintf(g_stSrv.acIpcPath, sizeof(g_stSrv.acIpcPath), "\\\\.\\pipe\\dm_plug_test_%d",
+                 (int)dm_os_getpid());
+#else
   (void)snprintf(g_stSrv.acIpcPath, sizeof(g_stSrv.acIpcPath), "%s/dm.sock", acDir);
+#endif
+#ifdef DM_ENABLE_TLS
   (void)snprintf(g_stSrv.acCa, sizeof(g_stSrv.acCa), "%s/ca.pem", acDir);
   (void)snprintf(g_stSrv.acSrvCert, sizeof(g_stSrv.acSrvCert), "%s/srv.pem", acDir);
   (void)snprintf(g_stSrv.acSrvKey, sizeof(g_stSrv.acSrvKey), "%s/srv.key", acDir);
@@ -615,6 +680,7 @@ static void test_tier_b_four_protos_and_bg_thread(void)
   (void)snprintf(acBadCert, sizeof(acBadCert), "%s/bad.pem", acDir);
   (void)snprintf(acBadKey, sizeof(acBadKey), "%s/bad.key", acDir);
   TEST_CHECK(0 == test__gen_tls_certs(acDir));
+#endif
 
   (void)dm_mutex_init(&g_stSrv.stLock);
   (void)dm_cond_init(&g_stSrv.stCond);
@@ -807,8 +873,7 @@ static void test_tier_b_four_protos_and_bg_thread(void)
   dm_cond_destroy(&g_stSrv.stCond);
   dm_mutex_destroy(&g_stSrv.stLock);
 
-  (void)snprintf(acRm, sizeof(acRm), "rm -rf '%s'", acDir);
-  (void)system(acRm);
+  test__rmdir_rf(acDir);
   return;
 }
 

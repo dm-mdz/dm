@@ -273,9 +273,11 @@ int main(void)
   dm_mod_info_st astList[8];
   dm_mem_tag_stat_st stModMem;
   test_slow_arg_st stSlow;
-  char acFiniMarker[128];
-  char acEnterMarker[128];
-  char acReleaseMarker[128];
+  char acTmp[256] = {0};
+  size_t uTmpLen = sizeof(acTmp);
+  char acFiniMarker[384];
+  char acEnterMarker[384];
+  char acReleaseMarker[384];
   int iCount = 0;
   int iErr = 0;
   int iWait = 0;
@@ -286,11 +288,15 @@ int main(void)
   printf("==== dm_mod hot-reload & drain tests (Wave 3) ====\n");
   dm_mem_tag_init();
   g_u16ModPort = (uint16)(TEST_MOD_PORT_BASE + ((uint32)dm_os_getpid() % 500u));
-  (void)snprintf(acFiniMarker, sizeof(acFiniMarker), "/tmp/dm_mod_v1_fini_%d.flag",
+  if (0 != dm_os_tmpdir(acTmp, &uTmpLen))
+  {
+    (void)snprintf(acTmp, sizeof(acTmp), ".");
+  }
+  (void)snprintf(acFiniMarker, sizeof(acFiniMarker), "%s/dm_mod_v1_fini_%d.flag", acTmp,
                  (int)dm_os_getpid());
-  (void)snprintf(acEnterMarker, sizeof(acEnterMarker), "/tmp/dm_mod_v1_enter_%d.flag",
+  (void)snprintf(acEnterMarker, sizeof(acEnterMarker), "%s/dm_mod_v1_enter_%d.flag", acTmp,
                  (int)dm_os_getpid());
-  (void)snprintf(acReleaseMarker, sizeof(acReleaseMarker), "/tmp/dm_mod_v1_rel_%d.flag",
+  (void)snprintf(acReleaseMarker, sizeof(acReleaseMarker), "%s/dm_mod_v1_rel_%d.flag", acTmp,
                  (int)dm_os_getpid());
   (void)remove(acFiniMarker);
   (void)remove(acEnterMarker);
