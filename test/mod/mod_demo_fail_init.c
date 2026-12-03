@@ -29,16 +29,17 @@ static void demo__fail_on_resp(dm_in const dm_link_resp_st *pstResp, dm_io void 
 
 static int demo__fail_init(void)
 {
-  const char *pcConn = getenv("DM_MOD_FAIL_CONN_ID");
+  char acConn[64];
+  size_t uConnLen = sizeof(acConn);
 
   /* 故意先覆写同 opID，再返回失败：若路由事务未回滚，客户端将错收到 "BROKEN" */
   (void)dm_link_request_register(DEMO_OP_VER, demo__fail_on_ver, NULL, NULL);
   /* P1-3 回归：失败 pfInit 期间发起一条出站请求，rollback 必须静默取消防 dlclose 后 UAF */
-  if ((NULL != pcConn) && ('\0' != pcConn[0]))
+  if ((0 == dm_os_getenv("DM_MOD_FAIL_CONN_ID", acConn, &uConnLen)) && ('\0' != acConn[0]))
   {
     dm_link_req_opt_st stReq;
     memset(&stReq, 0, sizeof(stReq));
-    stReq.u64ConnID = (dm_conn_id_t)strtoull(pcConn, NULL, 10);
+    stReq.u64ConnID = (dm_conn_id_t)strtoull(acConn, NULL, 10);
     stReq.u16OpID = 0x2999u;
     stReq.u32TimeoutMs = 5000u;
     stReq.pfOnResp = demo__fail_on_resp;

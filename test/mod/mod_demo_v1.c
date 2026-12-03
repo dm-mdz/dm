@@ -33,25 +33,31 @@ static int demo__v1_on_ver(dm_in void *pvArg)
 static void demo__v1_slow_work(dm_io void *pvArg)
 {
   demo_slow_ctx_st *pstCtx = (demo_slow_ctx_st *)pvArg;
-  const char *pcEnter = getenv("DM_MOD_V1_ENTER_FILE");
-  const char *pcRelease = getenv("DM_MOD_V1_RELEASE_FILE");
+  char acEnter[512];
+  char acRelease[512];
+  size_t uEnterLen = sizeof(acEnter);
+  size_t uReleaseLen = sizeof(acRelease);
+  int iHasEnter =
+      (0 == dm_os_getenv("DM_MOD_V1_ENTER_FILE", acEnter, &uEnterLen)) && ('\0' != acEnter[0]);
+  int iHasRelease = (0 == dm_os_getenv("DM_MOD_V1_RELEASE_FILE", acRelease, &uReleaseLen)) &&
+                    ('\0' != acRelease[0]);
 
-  if ((NULL != pcEnter) && ('\0' != pcEnter[0]))
+  if (iHasEnter)
   {
-    FILE *pf = fopen(pcEnter, "wb");
+    FILE *pf = fopen(acEnter, "wb");
     if (NULL != pf)
     {
       (void)fputs("entered\n", pf);
       (void)fclose(pf);
     }
   }
-  if ((NULL != pcRelease) && ('\0' != pcRelease[0]))
+  if (iHasRelease)
   {
     uint32 u32Max = (NULL != pstCtx) ? pstCtx->u32DelayMs : 5000u;
     uint32 u32Elapsed = 0u;
     while (u32Elapsed < u32Max)
     {
-      FILE *pf = fopen(pcRelease, "rb");
+      FILE *pf = fopen(acRelease, "rb");
       if (NULL != pf)
       {
         (void)fclose(pf);
@@ -128,10 +134,11 @@ static int demo__v1_init(void)
 
 static void demo__v1_fini(void)
 {
-  const char *pcMarker = getenv("DM_MOD_V1_FINI_FILE");
-  if ((NULL != pcMarker) && ('\0' != pcMarker[0]))
+  char acMarker[512];
+  size_t uMarkerLen = sizeof(acMarker);
+  if ((0 == dm_os_getenv("DM_MOD_V1_FINI_FILE", acMarker, &uMarkerLen)) && ('\0' != acMarker[0]))
   {
-    FILE *pf = fopen(pcMarker, "wb");
+    FILE *pf = fopen(acMarker, "wb");
     if (NULL != pf)
     {
       (void)fputs("v1_fini_done\n", pf);

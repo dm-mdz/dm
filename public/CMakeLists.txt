@@ -63,8 +63,11 @@ set(CMAKE_PDB_OUTPUT_DIRECTORY     "${DM_OUTPUT_BIN}")
 # ----------------------------------------------------------------------------
 # 第三方依赖
 # ----------------------------------------------------------------------------
-# libuv —— 内置、未修改,位于其原始位置。
+# libuv —— 内置、未修改,位于其原始位置（开启 PIC 供共享库 dm_plug_full 私有静态链接）。
 add_subdirectory(core/libuv)
+if(TARGET uv_a)
+  set_target_properties(uv_a PROPERTIES POSITION_INDEPENDENT_CODE ON)
+endif()
 
 # mbedTLS 3.6.8 LTS —— 内置、未修改,位于其原始位置(由 DM_ENABLE_TLS 门控)。
 # 关闭上游测试/程序/致命告警防污染 CTest 与构建,开启 PIC 供共享库 dm/dm_plug_full

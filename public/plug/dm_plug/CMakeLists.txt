@@ -39,6 +39,7 @@ target_include_directories(dm_plug_static PUBLIC
 set_target_properties(dm_plug_static PROPERTIES
   C_STANDARD 11
   C_STANDARD_REQUIRED ON
+  POSITION_INDEPENDENT_CODE ON
   OUTPUT_NAME "dm_plug")
 if(WIN32)
   set_target_properties(dm_plug_static PROPERTIES PREFIX "lib")
