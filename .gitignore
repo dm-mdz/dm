@@ -1,0 +1,36 @@
+# 构建产物(配置时创建,由 ./build.sh clean 删除)
+/build/
+buildlog/
+
+# libuv 测试集转换前备份(参考用,不入库)
+test/dm-uvtest.orig/
+
+# 编译产物与可执行文件(防止误提交)
+*.exe
+*.dll
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dylib
+*.pdb
+*.idb
+*.log
+
+# CMake 临时文件(若在仓库根目录手动调用 CMake 时产生)
+CMakeCache.txt
+CMakeFiles/
+
+# Python 字节码缓存(build.py 运行产生)
+__pycache__/
+*.pyc
+
+# 编辑器 / 系统杂项
+# .vscode/ 下的 c_cpp_properties.json 与 settings.json 为工程级可移植配置,
+# 建议提交;个人设置请用 .vscode/settings.local.json(已被忽略)。
+.vscode/*.local.json
+.cache/
+.idea/
+*.user
+Thumbs.db

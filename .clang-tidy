@@ -1,0 +1,29 @@
+---
+# DM_simple 纯 C11 静态分析配置（驱动 `python3 build.py lint` 与 VS Code clangd）
+# 原则：高信噪比、零噪音；仅关闭纯 C11 不适用项，绝不关闭真实 Bug 检查。
+# 关闭项说明：
+#   -clang-analyzer-cplusplus.* : C++ 专属检查，不适用于纯 C11
+#   -clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling :
+#       要求 MSVC Annex K (`fprintf_s`/`memcpy_s`)，macOS/Linux glibc 不支持；
+#       危险字符串函数已由 T-RULE-03 静态门禁强拦
+#   -bugprone-easily-swappable-parameters : C++ 强类型包装导向，对 C 回调签名噪音过大
+#   -cert-err33-c : 要求给每个 memcpy/memset/fprintf/snprintf 强加 (void)
+Checks: >-
+  -*,
+  clang-analyzer-*,
+  -clang-analyzer-cplusplus.*,
+  -clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling,
+  bugprone-*,
+  -bugprone-easily-swappable-parameters,
+  cert-*,
+  -cert-err33-c,
+  readability-isolate-declaration,
+  readability-braces-around-statements,
+  readability-misleading-indentation,
+  misc-redundant-expression
+
+WarningsAsErrors: '*'
+HeaderFilterRegex: '(^|/)(public/(core/dm|plug)|src)/'
+ExcludeHeaderFilterRegex: '(^|/)public/core/(libuv|mbedtls)/'
+FormatStyle: file
+...

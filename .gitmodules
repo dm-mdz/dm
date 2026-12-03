@@ -1,0 +1,7 @@
+[submodule "public/core/libuv"]
+	path = public/core/libuv
+	url = https://github.com/libuv/libuv.git
+	branch = v1.x
+[submodule "public/core/mbedtls"]
+	path = public/core/mbedtls
+	url = https://github.com/Mbed-TLS/mbedtls.git

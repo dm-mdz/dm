@@ -1,0 +1,16 @@
+DM (MDZ)
+Copyright 2026 MDZ
+
+This product is licensed under the Apache License, Version 2.0.
+
+Third-Party Components
+----------------------
+
+1. libuv (public/core/libuv)
+   License: MIT License
+   Upstream: https://github.com/libuv/libuv
+
+2. Mbed TLS (public/core/mbedtls)
+   License: Apache License, Version 2.0 (dual-licensed Apache-2.0 OR GPL-2.0-or-later;
+            used in this project under Apache-2.0)
+   Upstream: https://github.com/Mbed-TLS/mbedtls

@@ -1,0 +1,8 @@
+# 对齐《DM / C 编码规范》：Allman 风格、2 空格缩进、100 列、extern "C" 不缩进
+BasedOnStyle: LLVM
+IndentWidth: 2
+BreakBeforeBraces: Allman
+ColumnLimit: 100
+AllowShortFunctionsOnASingleLine: None
+SortIncludes: Never
+IndentExternBlock: NoIndent

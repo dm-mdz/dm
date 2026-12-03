@@ -1,0 +1,116 @@
+name: CI
+
+on:
+  push:
+    branches: [main, clean-base]
+  pull_request:
+    branches: [main]
+
+jobs:
+  static-gates:
+    name: Static Gates (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build g++ clang-format
+
+      - name: Run check_bld.py adversarial self-tests (58 cases)
+        run: python3 test/bld/check_bld.py --self-test
+
+      - name: Run static quality & layer gates (22 gates)
+        run: python3 build.py check
+
+  build-linux:
+    name: Build & Test (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build openssl
+
+      - name: Debug build & full CTest (with cmddm + TLS)
+        run: |
+          python3 build.py dmcmd debug all
+          python3 build.py dmcmd test
+
+      - name: Release build & full CTest
+        run: |
+          python3 build.py clean
+          python3 build.py dmcmd release all
+          python3 build.py dmcmd test
+
+      - name: Build & CTest with DM_ENABLE_TLS=OFF
+        run: |
+          python3 build.py clean
+          CMAKE_ARGS="-DDM_ENABLE_TLS=OFF" python3 build.py dmcmd debug all
+          python3 build.py dmcmd test
+
+  build-macos:
+    name: Build & Test (macOS)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install ninja
+        run: brew install ninja
+
+      - name: Debug build & full CTest (with cmddm + TLS)
+        run: |
+          python3 build.py dmcmd debug all
+          python3 build.py dmcmd test
+
+      - name: Release build & full CTest
+        run: |
+          python3 build.py clean
+          python3 build.py dmcmd release all
+          python3 build.py dmcmd test
+
+  build-windows:
+    name: Build & Test (Windows MSYS2 MinGW64)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup MSYS2 MinGW64
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-python
+
+      - name: Debug build & CTest (with cmddm + TLS)
+        run: |
+          python3 build.py dmcmd debug all
+          python3 build.py dmcmd test
+
+      - name: Release build & CTest
+        run: |
+          python3 build.py clean
+          python3 build.py dmcmd release all
+          python3 build.py dmcmd test
