@@ -377,13 +377,44 @@ static void test_flock_cloexec_and_info(dm_in const char *pcDir)
 static uint64 test__mem_total_allocs(void)
 {
   uint64 u64Sum = 0u;
-  int iTag = 0;
+  size_t uTag = 0u;
+  size_t uCount = dm_mem_tag_count();
 
-  for (iTag = 0; iTag < DM_MEM_TAG_COUNT; iTag++)
+  for (uTag = 0u; uTag < uCount; uTag++)
   {
     dm_mem_tag_stat_st stStat;
-    dm_mem_tag_stat(iTag, &stStat);
+    dm_mem_tag_stat((int)uTag, &stStat);
     u64Sum += stStat.u64TotalAllocs;
+  }
+  return u64Sum;
+}
+
+static uint64 test__mem_live_blocks(void)
+{
+  uint64 u64Sum = 0u;
+  size_t uTag = 0u;
+  size_t uCount = dm_mem_tag_count();
+
+  for (uTag = 0u; uTag < uCount; uTag++)
+  {
+    dm_mem_tag_stat_st stStat;
+    dm_mem_tag_stat((int)uTag, &stStat);
+    u64Sum += stStat.u64LiveBlocks;
+  }
+  return u64Sum;
+}
+
+static uint64 test__mem_live_bytes(void)
+{
+  uint64 u64Sum = 0u;
+  size_t uTag = 0u;
+  size_t uCount = dm_mem_tag_count();
+
+  for (uTag = 0u; uTag < uCount; uTag++)
+  {
+    dm_mem_tag_stat_st stStat;
+    dm_mem_tag_stat((int)uTag, &stStat);
+    u64Sum += stStat.u64LiveBytes;
   }
   return u64Sum;
 }
@@ -448,13 +479,17 @@ static void test_sha256_all(dm_in const char *pcDir)
                strcmp(acHex, "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"));
   }
 
-  /* TC-SHA-04: 256 KB UTF-8 中文名文件流式摘要 + 累计堆分配增量为 0 验证 */
-  TEST_CASE("TC-SHA-04..08: 256KB UTF-8 file streaming (0 heap), zeroize, bounds & hex");
+  /* TC-SHA-04: 256 KB UTF-8 中文名文件流式摘要 + 堆分配与零泄漏验证 */
+  TEST_CASE("TC-SHA-04..08: 256KB UTF-8 file streaming (0 leak / O(1) alloc), zeroize & hex");
   {
     const size_t uBig = 262144u;
     uint8 *pu8Big = (uint8 *)dm_malloc(uBig);
     uint64 u64AllocsBefore = 0u;
     uint64 u64AllocsAfter = 0u;
+    uint64 u64BlocksBefore = 0u;
+    uint64 u64BlocksAfter = 0u;
+    uint64 u64BytesBefore = 0u;
+    uint64 u64BytesAfter = 0u;
 
     TEST_CHECK(NULL != pu8Big);
     for (uIdx = 0u; uIdx < (uint32)uBig; uIdx++)
@@ -464,12 +499,49 @@ static void test_sha256_all(dm_in const char *pcDir)
     (void)snprintf(acPath, sizeof(acPath),
                    "%s/\xe6\xb5\x8b\xe8\xaf\x95_\xe6\x8c\x87\xe7\xba\xb9.bin", pcDir);
     TEST_CHECK(DM_OK == dm_fs_write_atomic(acPath, pu8Big, uBig, 0600));
-    TEST_CHECK(DM_OK == dm_sha256_buf(pu8Big, uBig, au8Dig1));
 
+    /* 全平台（含 Windows）强校验：纯内存计算 dm_sha256_buf 严格 0 堆分配 */
     u64AllocsBefore = test__mem_total_allocs();
-    TEST_CHECK(DM_OK == dm_sha256_file(acPath, au8Dig2));
+    TEST_CHECK(DM_OK == dm_sha256_buf(pu8Big, uBig, au8Dig1));
     u64AllocsAfter = test__mem_total_allocs();
     TEST_CHECK(u64AllocsBefore == u64AllocsAfter);
+
+    /* 流式文件摘要：256KB = 32 次 8KB 栈缓冲读取 */
+    u64AllocsBefore = test__mem_total_allocs();
+    u64BlocksBefore = test__mem_live_blocks();
+    u64BytesBefore = test__mem_live_bytes();
+    TEST_CHECK(DM_OK == dm_sha256_file(acPath, au8Dig2));
+    u64AllocsAfter = test__mem_total_allocs();
+    u64BlocksAfter = test__mem_live_blocks();
+    u64BytesAfter = test__mem_live_bytes();
+
+    /* 全平台强校验：严格 0 泄漏（存活块数与存活字节数归零增量） */
+    TEST_CHECK(u64BlocksBefore == u64BlocksAfter);
+    TEST_CHECK(u64BytesBefore == u64BytesAfter);
+#if !defined(_WIN32)
+    /* POSIX 强校验：dm_sha256_file 自身及 libuv 路径调用严格 0 堆分配 */
+    TEST_CHECK(u64AllocsBefore == u64AllocsAfter);
+#else
+    /*
+     * Windows 下 libuv uv_fs_open 需将 UTF-8 路径转为 UTF-16 WCHAR* 调 CreateFileW，
+     * 期间通过 uv__malloc（已接入 DM SLUB）做 O(1) 临时路径分配并立即释放，与 256KB
+     * 文件体（32 次 8KB 分片读循环）无关；此处验证分配次数 <= 4 且与文件体大小无关。
+     */
+    {
+      uint64 u64BigDelta = u64AllocsAfter - u64AllocsBefore;
+      uint64 u64SmallBefore = 0u;
+      uint64 u64SmallAfter = 0u;
+      uint8 au8SmallDig[DM_SHA256_DIGEST_SIZE];
+
+      TEST_CHECK((u64AllocsAfter >= u64AllocsBefore) && (u64BigDelta <= 4u));
+      TEST_CHECK(DM_OK == dm_fs_write_atomic(acPath, pu8Big, 16u, 0600));
+      u64SmallBefore = test__mem_total_allocs();
+      TEST_CHECK(DM_OK == dm_sha256_file(acPath, au8SmallDig));
+      u64SmallAfter = test__mem_total_allocs();
+      TEST_CHECK((u64SmallAfter >= u64SmallBefore) &&
+                 ((u64SmallAfter - u64SmallBefore) == u64BigDelta));
+    }
+#endif
     TEST_CHECK(0 == memcmp(au8Dig1, au8Dig2, sizeof(au8Dig1)));
     dm_free(pu8Big);
   }
