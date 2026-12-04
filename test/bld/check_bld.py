@@ -1053,17 +1053,17 @@ def check_layers(root=ROOT):
     cmddm_dir = os.path.join(root, "public", "plug", "cmddm")
     app_src = os.path.join(root, "src")
 
-    # 0) adapter/: 禁止包含 infra / service / link / scenario / dm/{mem,log,tlv,list,hash,frame,link,link_tls,gather,sys_proto,mod}.h / plug / src
+    # 0) adapter/: 禁止包含 infra / service / link / scenario / dm/{mem,log,tlv,list,hash,rbtree,frame,flock,sha256,fs_util,link,link_tls,gather,sys_proto,mod}.h / plug / src
     adapter_target_forbid = re.compile(
         r"(?:^|/)(?:infra|service|link|scenario|plug|dm_plug|cmddm)/"
-        r"|(?:^|/)dm/(?:mem|log|tlv|list|hash|frame|link|link_tls|gather|sys_proto|mod)\.h$"
+        r"|(?:^|/)dm/(?:mem|log|tlv|list|hash|rbtree|frame|flock|sha256|fs_util|link|link_tls|gather|sys_proto|mod)\.h$"
         r"|(?:^|/)(?:plug|plug_client|cmddm|cmddm_internal)\.h$"
         r"|^(?:\.\./)*src/"
     )
     adapter_resolved_forbid = re.compile(
         r"^(?:src|public/plug)/"
         r"|^public/core/dm/src/(?:infra|service|link|scenario)/"
-        r"|^public/core/dm/include/dm/(?:mem|log|tlv|list|hash|frame|link|link_tls|gather|sys_proto|mod)\.h$"
+        r"|^public/core/dm/include/dm/(?:mem|log|tlv|list|hash|rbtree|frame|flock|sha256|fs_util|link|link_tls|gather|sys_proto|mod)\.h$"
     )
     for path in our_files(os.path.join(dm_src, "adapter"), skip_gen=False, root=root):
         rpath = rel(path, root=root)
@@ -1201,7 +1201,11 @@ def check_layers(root=ROOT):
         "public/core/dm/include/dm/tlv.h",
         "public/core/dm/include/dm/list.h",
         "public/core/dm/include/dm/hash.h",
+        "public/core/dm/include/dm/rbtree.h",
         "public/core/dm/include/dm/frame.h",
+        "public/core/dm/include/dm/flock.h",
+        "public/core/dm/include/dm/sha256.h",
+        "public/core/dm/include/dm/fs_util.h",
         "public/core/dm/include/dm/sys_proto.h",
     ))
     for hdr in our_files(dm_inc, exts=(".h",), skip_gen=True, root=root):
@@ -1940,6 +1944,40 @@ def run_layer_self_test():
         _expect_fail(
             "18c_dm_inc_link_tls_h_forbids_mod_h",
             {"public/core/dm/include/dm/link_tls.h": "#include <dm/mod.h>\n"},
+            "[dm/include]",
+        )
+        _expect_fail(
+            "18d_adapter_forbids_v34_infra_hdrs",
+            {
+                "public/core/dm/src/adapter/bad_flk.c": "#include <dm/flock.h>\n",
+                "public/core/dm/src/adapter/bad_sha.c": "#include <dm/sha256.h>\n",
+                "public/core/dm/src/adapter/bad_fsu.c": "#include <dm/fs_util.h>\n",
+            },
+            "[adapter]",
+        )
+        _expect_fail(
+            "18e_dm_inc_flock_h_forbids_gather_h",
+            {"public/core/dm/include/dm/flock.h": "#include <dm/gather.h>\n"},
+            "[dm/include]",
+        )
+        _expect_fail(
+            "18f_dm_inc_sha256_h_forbids_link_h",
+            {"public/core/dm/include/dm/sha256.h": "#include <dm/link.h>\n"},
+            "[dm/include]",
+        )
+        _expect_fail(
+            "18g_dm_inc_fs_util_h_forbids_mod_h",
+            {"public/core/dm/include/dm/fs_util.h": "#include <dm/mod.h>\n"},
+            "[dm/include]",
+        )
+        _expect_fail(
+            "18h_adapter_forbids_rbtree_h",
+            {"public/core/dm/src/adapter/bad_rb.c": "#include <dm/rbtree.h>\n"},
+            "[adapter]",
+        )
+        _expect_fail(
+            "18i_dm_inc_rbtree_h_forbids_link_h",
+            {"public/core/dm/include/dm/rbtree.h": "#include <dm/link.h>\n"},
             "[dm/include]",
         )
 

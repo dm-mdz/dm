@@ -269,7 +269,8 @@ DM_API void dm_set_listen_port(dm_in uint16 u16Port);
 
 /* ---- 预留区(200~499):按层预留在注释处,后续按需补 #define ---- */
 /* 预留:200~299  infra 基础层 */
-#define DM_MEM_TAG_INFRA_HASH 200 /* 哈希表(桶与节点) */
+#define DM_MEM_TAG_INFRA_HASH 200  /* 哈希表(桶与节点) */
+#define DM_MEM_TAG_INFRA_FLOCK 201 /* 跨进程文件锁句柄 dm_flock */
 /* 预留:300~399  service 层(DM 通用服务层,按需分配 tag) */
 #define DM_MEM_TAG_SERVICE_GATHER 300 /* 通用 N:1 汇聚服务 dm_gather */
 #define DM_MEM_TAG_MOD 301            /* 动态业务模块热加载管理 dm_mod */

@@ -185,6 +185,7 @@ static const char *g_apcTagName[DM_MEM_TAG_COUNT] = {
     [DM_MEM_TAG_LINK_TX] = "link_tx",
     [DM_MEM_TAG_LINK_RX] = "link_rx",
     [DM_MEM_TAG_INFRA_HASH] = "infra.hash",
+    [DM_MEM_TAG_INFRA_FLOCK] = "infra.flock",
     [DM_MEM_TAG_SERVICE_GATHER] = "svc.gather",
     [DM_MEM_TAG_MOD] = "mod",
     [DM_MEM_TAG_SCENARIO] = "scenario",

@@ -46,7 +46,11 @@ dm_enable_strict_warnings(dm)
 add_library(dm_static STATIC ${dm_sources}
   include/dm/list.h
   include/dm/tlv.h
-  include/dm/mem.h)
+  include/dm/mem.h
+  include/dm/flock.h
+  include/dm/sha256.h
+  include/dm/fs_util.h
+  include/dm/rbtree.h)
 target_include_directories(dm_static PUBLIC
   $<BUILD_INTERFACE:${dm_include_dir}>
   $<INSTALL_INTERFACE:include>)

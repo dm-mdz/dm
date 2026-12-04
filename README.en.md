@@ -3,7 +3,7 @@
 > [简体中文](README.md) | **English** | [Coding & Architecture Standard](CODING_STANDARD.en.md) | [CLI Manual](doc/cmddm.en.md)
 
 A minimal, high-performance, cross-platform (macOS / Linux / Windows) C11 service framework. The core library `dm` isolates unmodified [libuv](public/core/libuv) and [mbedTLS v3.6.8](public/core/mbedtls) submodules behind a strict five-layer architecture:
-**adapter** / **infra** (`mem`/`log`/`tlv`/`hash`/`list`/`frame`) / **service** (`gather`) / **link** (`TCP`/`UDP`/`IPC`/`TLS 1.2+1.3 mTLS`) / **scenario** (built-in pure-TLV system scene + `dm_mod` dynamic hot-reload).
+**adapter** / **infra** (`mem`/`log`/`tlv`/`hash`/`list`/`rbtree`/`frame`/`flock`/`sha256`/`fs_util`) / **service** (`gather`) / **link** (`TCP`/`UDP`/`IPC`/`TLS 1.2+1.3 mTLS`) / **scenario** (built-in pure-TLV system scene + `dm_mod` dynamic hot-reload).
 
 ## Layout
 
@@ -19,7 +19,7 @@ public/                         CMake source root (build entry)
         dm.h                    main entry (errno map, allocator proxy, dm_main)
         dm/adapter.h            auto-generated adapter: 319 dm_* pass-throughs
         dm/frame.h              16B extensible multiplexed frame header (REQ / RESP / NOTIFY)
-        dm/tlv.h                zero-dep bounded TLV codec; type/list/hash/mem/log/errno/version alongside
+        dm/tlv.h                zero-dep bounded TLV codec; type/list/hash/rbtree/mem/log/flock/sha256/fs_util/errno/version alongside
         dm/sys_proto.h          zero-dep 6 built-in system opcodes & TLV tags (shared by dm & cmddm)
         dm/gather.h             generic N:1 result gatherer (ONCE/WINDOW, single shared timer)
         dm/link.h               protocol-agnostic full-duplex link API (listen/dial/request/response/notify/publish)
@@ -29,7 +29,7 @@ public/                         CMake source root (build entry)
         dm.c                    top-level static wiring, env-configured listeners & Graceful Drain (exit 0/75)
         mod.c                   top-level dynamic loader (staging copy + ABI check + atomic route tx + drain unload)
         adapter/                auto-generated adapter implementation (adapter.c)
-        infra/                  mem.c (8-class SLUB + live tag ledger), log.c
+        infra/                  mem.c (8-class SLUB + live tag ledger), log.c, rbtree.c, flock.c, sha256.c, fs_util.c
         service/                framework common services: gather.c (0 <dm/link.h> dependency)
         link/                   protocol-agnostic core link.c + orthogonal proto plugins proto/{stream.h,tcp.c,udp.c,ipc.c,tls.c}
         scenario/               built-in system scene: sys_scene.c (ECHO / STAT / MEM / LOG / SHUTDOWN / MOD)
@@ -41,12 +41,12 @@ public/                         CMake source root (build entry)
 src/                            daemon deliverable dm_main (links shared libdm for dynamic hot-reload)
   main.c                        forwards to dm_main(); app code extends src/service/ and src/scenario/
 test/                           modular test suite (CTest auto-discovery)
-  dmlib/                        infra + gather tests (list / hash / mem / tlv / log / gather)
+  dmlib/                        infra + gather tests (list / hash / rbtree / mem / tlv / log / gather / flock / sha256 / fs_util)
   link/                         full-stack link tests (16B framing / route tx / TCP / UDP / IPC / TLS mTLS / sys_scene)
   plug/                         dual-tier dm_plug tests (Tier A + Tier B 4 protocols, bg concurrency, notify & reverse REQ)
   mod/                          shared-libdm dynamic hot-load / in-flight draining reload / atomic rollback tests
   cmddm/                        real dual-process E2E (spawns dm_main + runs cmddm over TCP/UDP/IPC/mTLS, 0-disconnect reload & exit 75)
-  bld/                          22-rule static coding & 5-layer dependency gate (check_bld.py, 81 adversarial self-tests)
+  bld/                          22-rule static coding & 5-layer dependency gate (check_bld.py, 87 adversarial self-tests)
   dm-uvtest/                    selected libuv tests adapted to dm_*
 build.py                        single cross-platform build & verification entry (Python 3)
 CODING_STANDARD.md              C11 coding & 5-layer architecture standard
@@ -75,7 +75,7 @@ CODING_STANDARD.md              C11 coding & 5-layer architecture standard
 python3 build.py hooks                     # enable .githooks (build+lint+check gate stamp & waiver workflow)
 python3 build.py verify                    # full pipeline: 22 static gates -> Debug all (-Werror) -> clang-tidy -> CTest
 python3 build.py check                     # 22 static gates (formatting, C++20 header hygiene, 5-layer isolation)
-python3 test/bld/check_bld.py --self-test  # 81 adversarial gate self-tests
+python3 test/bld/check_bld.py --self-test  # 87 adversarial gate self-tests
 python3 build.py dmcmd release all && python3 build.py dmcmd test   # Release build & full CTest
 CMAKE_ARGS="-DDM_ENABLE_TLS=OFF" python3 build.py debug all         # build with TLS disabled
 ```

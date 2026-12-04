@@ -21,6 +21,7 @@
  * Windows 约 [-4096,-3000](硬编码)。dm 预留 [-100000,…] 区间,
  * 位于 libuv 范围之外,与其未来扩展绝不冲突。
  */
+#define DM_OK 0 /* 成功（与 DM_SUCCESS 等价） */
 #define DM_ERRNO_BASE (-100000)
 
 #define DM__FAILD (DM_ERRNO_BASE)                     /* 一般失败 */

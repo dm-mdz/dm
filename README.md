@@ -3,7 +3,7 @@
 > **简体中文** | [English](README.en.md) | [编码与架构规范](CODING_STANDARD.md) | [命令行手册](doc/cmddm.md)
 
 一个极简、高性能、跨平台（macOS / Linux / Windows）的 C11 服务框架。核心库 `dm` 将 [libuv](public/core/libuv) 与 [mbedTLS v3.6.8](public/core/mbedtls) 完全隔离于应用之外（均以**未修改**原位子模块集成），严格按五层架构组织：
-**adapter 适配层** / **infra 基础层**（mem/log/tlv/hash/list/frame） / **service 通用服务层**（gather） / **link 通信层**（TCP/UDP/IPC/TLS 1.2+1.3 mTLS） / **scenario 场景层**（含内置纯 TLV 系统场景与 `dm_mod` 动态热插拔）。
+**adapter 适配层** / **infra 基础层**（mem/log/tlv/hash/list/rbtree/frame/flock/sha256/fs_util） / **service 通用服务层**（gather） / **link 通信层**（TCP/UDP/IPC/TLS 1.2+1.3 mTLS） / **scenario 场景层**（含内置纯 TLV 系统场景与 `dm_mod` 动态热插拔）。
 
 ## 目录布局
 
@@ -19,7 +19,7 @@ public/                         CMake 源码根（构建入口）
         dm.h                    总入口（含错误码表、分配器代理、dm_main）
         dm/adapter.h            适配层（自动生成）：319 个 dm_* 直通封装
         dm/frame.h              16B 可扩展多路复用帧头（REQ / RESP / NOTIFY）
-        dm/tlv.h                零依赖有界 TLV 编解码；同目录含 type/list/hash/mem/log/errno/version
+        dm/tlv.h                零依赖有界 TLV 编解码；同目录含 type/list/hash/rbtree/mem/log/flock/sha256/fs_util/errno/version
         dm/sys_proto.h          零依赖 6 个内置系统场景操作号与 TLV Tag（dm 与 cmddm 共用）
         dm/gather.h             通用 N:1 结果汇聚原语（ONCE/WINDOW，共享单定时器）
         dm/link.h               全双工协议无关通信层公共契约（listen/dial/request/response/notify/publish）
@@ -29,7 +29,7 @@ public/                         CMake 源码根（构建入口）
         dm.c                    顶层静态装配、环境变量监听配置与 Graceful Drain 冷停机（退出码 0/75）
         mod.c                   顶层动态装配器（拷贝隔离 + ABI 校验 + 原子路由事务 + 在途排空卸载）
         adapter/                适配层实现（自动生成 adapter.c）
-        infra/                  基础层实现：mem.c（8 档 SLUB + 标签账本）、log.c
+        infra/                  基础层实现：mem.c（8 档 SLUB + 标签账本）、log.c、rbtree.c、flock.c、sha256.c、fs_util.c
         service/                框架级通用服务层：gather.c（0 <dm/link.h> 依赖）
         link/                   协议无关通信核心 link.c + 独立正交协议插件 proto/{stream.h,tcp.c,udp.c,ipc.c,tls.c}
         scenario/               内置系统场景层：sys_scene.c（ECHO / STAT / MEM / LOG / SHUTDOWN / MOD）
@@ -41,12 +41,12 @@ public/                         CMake 源码根（构建入口）
 src/                            守护进程交付件 dm_main（动态链接共享 libdm，支持动态热插拔）
   main.c                        转调 dm_main()；业务按规范扩展 src/service/ 与 src/scenario/
 test/                           模块化测试套件（CTest 自动发现）
-  dmlib/                        基础层 + gather 汇聚测试（list / hash / mem / tlv / log / gather）
+  dmlib/                        基础层 + gather 汇聚测试（list / hash / rbtree / mem / tlv / log / gather / flock / sha256 / fs_util）
   link/                         通信层全栈测试（16B 复用帧 / 路由事务 / TCP / UDP / IPC / TLS mTLS / sys_scene）
   plug/                         双档 dm_plug 测试（方案 A 纯引擎 + 方案 B 四协议 & 后台并发/反向请求/推送）
   mod/                          动态业务模块共享 libdm 热加载 / 在途排空热替换 / 失败原子回滚测试
   cmddm/                        真实双进程端到端测试（拉起 dm_main + 运行 cmddm 测四协议 / 0断连热替换 / 冷重启退出码75）
-  bld/                          22 项静态规范与五层依赖门禁（check_bld.py，含 81 项对抗自测）
+  bld/                          22 项静态规范与五层依赖门禁（check_bld.py，含 87 项对抗自测）
   dm-uvtest/                    适配为 dm_* 的 libuv 核心回归测试
 build.py                        跨平台唯一构建与验证脚本（Python 3）
 CODING_STANDARD.md              C11 极简编码与五层架构规范（人类与 AI 共用正本）
@@ -75,7 +75,7 @@ CODING_STANDARD.md              C11 极简编码与五层架构规范（人类�
 python3 build.py hooks                     # 启用 .githooks（提交前强制编译+lint+22项规范并自动签章）
 python3 build.py verify                    # 首选一条龙：22 项门禁 -> Debug 全编(-Werror) -> clang-tidy -> 全量 CTest
 python3 build.py check                     # 仅跑 22 项静态规范、C++20 公共头卫生与五层依赖门禁
-python3 test/bld/check_bld.py --self-test  # 跑 81 项静态门禁对抗自测
+python3 test/bld/check_bld.py --self-test  # 跑 87 项静态门禁对抗自测
 python3 build.py dmcmd release all && python3 build.py dmcmd test   # Release 全量编译与测试
 CMAKE_ARGS="-DDM_ENABLE_TLS=OFF" python3 build.py debug all         # 无 TLS 裁剪构建
 ```
