@@ -51,4 +51,11 @@
 #define DM__MOD_ERR_BUSY (DM_ERRNO_BASE - 24)         /* 动态模块排空中或槽位已满 */
 #define DM__MOD_ERR_NOT_FOUND (DM_ERRNO_BASE - 25)    /* 动态模块未找到 */
 
+/*
+ * 外部可选扩展错误码中立预留区间：[-101999, -101000]（共 1000 槽，与核心 [-100999, -100000]
+ * 隔离）。 核心头文件不感知具体扩展名称；各扩展模块在自身头文件按固定 16 槽步长映射具名常量。
+ */
+#define DM_ERR_EXT_BASE (DM_ERRNO_BASE - 1000) /* -101000：扩展错误码起点 */
+#define DM_ERR_EXT_MIN (DM_ERRNO_BASE - 1999)  /* -101999：扩展错误码下界 */
+
 #endif /* DM_ERRNO_H */

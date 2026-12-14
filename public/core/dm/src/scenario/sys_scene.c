@@ -14,7 +14,9 @@
 #include <dm/link.h>
 #include <dm/log.h>
 #include <dm/mem.h>
+#ifdef DM_ENABLE_MOD
 #include <dm/mod.h>
+#endif
 #include <dm/sys_proto.h>
 #include <dm/tlv.h>
 
@@ -23,8 +25,10 @@
 #define DM__SYS_RESP_BUF_SIZE 16384u
 #define DM__SYS_DRAIN_DEFAULT_MS 5000u
 #define DM__SYS_DRAIN_MAX_MS 600000u
+#ifdef DM_ENABLE_MOD
 #define DM__SYS_MOD_LIST_MAX 128u
 #define DM__SYS_MOD_PATH_MAX 512u
+#endif
 
 typedef void (*dm__sys_shutdown_cb)(dm_in int iExitCode, dm_in uint32 u32DrainMs);
 
@@ -233,6 +237,7 @@ static int dm__sys_on_shutdown(dm_in void *pvArg)
   return DM_SUCCESS;
 }
 
+#ifdef DM_ENABLE_MOD
 static int dm__sys_on_mod_list(dm_in dm_link_msg_st *pstMsg)
 {
   dm_mod_info_st astMods[DM__SYS_MOD_LIST_MAX];
@@ -258,10 +263,12 @@ static int dm__sys_on_mod_list(dm_in dm_link_msg_st *pstMsg)
   return dm_link_response(pstMsg->u64ConnID, pstMsg->u32Seq, DM_SUCCESS, au8Out,
                           (uint32)dm_tlv_wr_len(&stWr));
 }
+#endif
 
 static int dm__sys_on_mod(dm_in void *pvArg)
 {
   dm_link_msg_st *pstMsg = (dm_link_msg_st *)pvArg;
+#ifdef DM_ENABLE_MOD
   char acName[DM_MOD_NAME_MAX] = "";
   char acPath[DM__SYS_MOD_PATH_MAX] = "";
   dm_tlv_rd_st stRd;
@@ -316,6 +323,9 @@ static int dm__sys_on_mod(dm_in void *pvArg)
     iRc = DM_UNSUPPORTED;
   }
   return dm_link_response(pstMsg->u64ConnID, pstMsg->u32Seq, iRc, NULL, 0u);
+#else
+  return dm_link_response(pstMsg->u64ConnID, pstMsg->u32Seq, DM_UNSUPPORTED, NULL, 0u);
+#endif
 }
 
 int dm__sys_scene_init(dm_in dm__sys_shutdown_cb pfOnShutdown)

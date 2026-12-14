@@ -248,6 +248,9 @@ int dm_link_publish(dm_in uint16 u16TopicID, dm_in const void *pvData, dm_in uin
 /* 读取通信层运行期只读统计快照（调用方提供输出结构体） */
 void dm_link_stats_get(dm_out dm_link_stats_st *pstOut);
 
+/* 供外部注册的传输协议插件上报错帧/握手非法计数（仅主循环线程调用） */
+void dm_link_wire_err_inc(void);
+
 #ifdef __cplusplus
 }
 #endif

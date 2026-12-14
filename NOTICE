@@ -14,3 +14,19 @@ Third-Party Components
    License: Apache License, Version 2.0 (dual-licensed Apache-2.0 OR GPL-2.0-or-later;
             used in this project under Apache-2.0)
    Upstream: https://github.com/Mbed-TLS/mbedtls
+
+3. llhttp (public/ext/third_party/llhttp)
+   License: MIT License
+   Upstream: https://github.com/nodejs/llhttp
+
+4. SQLite (public/ext/third_party/sqlite3)
+   License: Public Domain (SQLite Blessing)
+   Upstream: https://www.sqlite.org/
+
+5. yyjson (public/ext/third_party/yyjson)
+   License: MIT License
+   Upstream: https://github.com/ibireme/yyjson
+
+6. Monocypher (public/ext/third_party/monocypher)
+   License: CC0-1.0 OR BSD-2-Clause
+   Upstream: https://monocypher.org/

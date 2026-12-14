@@ -413,7 +413,7 @@ static void dm__udp_on_ep_recv(dm_in dm_udp_st *pstHandle, dm_in ssize_t iNRead,
   }
   if (DM_SUCCESS != dm__udp_decode_dgram((const uint8 *)pstBuf->base, (uint32)iNRead, &stIn))
   {
-    dm__link_wire_err_inc();
+    dm_link_wire_err_inc();
     return;
   }
   pstPeer = dm__udp_ep_find_or_add_peer(pstEp, pstAddr);
@@ -439,7 +439,7 @@ static void dm__udp_on_cli_recv(dm_in dm_udp_st *pstHandle, dm_in ssize_t iNRead
   }
   if (DM_SUCCESS != dm__udp_decode_dgram((const uint8 *)pstBuf->base, (uint32)iNRead, &stIn))
   {
-    dm__link_wire_err_inc();
+    dm_link_wire_err_inc();
     return;
   }
   (void)pstConn->pstUp->pfOnMsg(pstConn->u64ConnID, &stIn);

@@ -24,7 +24,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # VERSION 需与 core/dm/include/dm/version.h 中的 DM_VERSION_* 宏保持一致,
 # 这是 dm 库自身的版本,与内置的 libuv 版本相互独立。
 project(dm
-  VERSION 0.1.0
+  VERSION 3.5.0
   DESCRIPTION "dm - core library demo project"
   LANGUAGES C)
 
@@ -44,7 +44,23 @@ option(DM_BUILD_PLUG  "构建插件侧交付件 plug/dm_plug(+可选 cmddm)" ON)
 # cmddm 默认关闭:需要时由最外层构建脚本传入 dmcmd 标志(注入 -DDM_BUILD_CMDDM=ON),
 # 或直接 cmake -DDM_BUILD_CMDDM=ON。见 build.py 的 dmcmd 用法。
 option(DM_BUILD_CMDDM "构建 dm 侧调试命令行主机 plug/cmddm" OFF)
-option(DM_ENABLE_TLS  "Enable built-in TLS via mbedTLS" ON)
+# 核心协议与运行期模块裁剪开关（全默认 ON，按需关闭以极简缩体；link.c 消息分发核心永久保留）
+option(DM_ENABLE_PROTO_TCP "Enable built-in TCP(1) transport plugin" ON)
+option(DM_ENABLE_PROTO_UDP "Enable built-in UDP(2) transport plugin" ON)
+option(DM_ENABLE_PROTO_IPC "Enable built-in IPC(3) transport plugin" ON)
+option(DM_ENABLE_TLS       "Enable built-in TLS(5) transport plugin via mbedTLS" ON)
+option(DM_ENABLE_MOD       "Enable dynamic module hot-reload assembler (dm_mod)" ON)
+option(DM_ENABLE_SYS_SCENE "Enable built-in system scenario (ECHO/STAT/MEM/LOG/SHUTDOWN/MOD)" ON)
+option(DM_ENABLE_GATHER    "Enable generic N:1 gather service (dm_gather)" ON)
+option(DM_ENABLE_FS_TOOLS  "Enable standalone infra tools (flock / sha256 / fs_util)" ON)
+
+# 可选重扩展开关（全默认 OFF，位于同级 public/ext/，核心默认零引入）
+option(DM_EXT_HTTP   "Build public/ext/proto_http (HTTP/WS/SSE via llhttp)" OFF)
+option(DM_EXT_SQLITE "Build public/ext/db_sqlite (SQLite WAL + single writer thread)" OFF)
+option(DM_EXT_JSON   "Build public/ext/json (yyjson + SLUB + sensitive zeroing)" OFF)
+option(DM_EXT_CRYPTO "Build public/ext/crypto (monocypher + mbedcrypto AES-GCM/HKDF)" OFF)
+option(DM_EXT_PROC   "Build public/ext/proc_ext (isolated process tree + PTY)" OFF)
+set(DM_EXT_CORE_TARGET "dm_static" CACHE STRING "Core DM target linked by public/ext/* (dm_static or dm)")
 
 # ----------------------------------------------------------------------------
 # 输出布局(供下列所有目标共用)
@@ -69,10 +85,10 @@ if(TARGET uv_a)
   set_target_properties(uv_a PROPERTIES POSITION_INDEPENDENT_CODE ON)
 endif()
 
-# mbedTLS 3.6.8 LTS —— 内置、未修改,位于其原始位置(由 DM_ENABLE_TLS 门控)。
-# 关闭上游测试/程序/致命告警防污染 CTest 与构建,开启 PIC 供共享库 dm/dm_plug_full
+# mbedTLS 3.6.8 LTS —— 内置、未修改,位于其原始位置(由 DM_ENABLE_TLS 或 DM_EXT_CRYPTO 门控)。
+# 关闭上游测试/程序/致命告警防污染 CTest 与构建,开启 PIC 供共享库 dm/dm_plug_full/dm_ext_crypto
 # 私有静态链接,并以 SYSTEM 头隔离防止 mbedTLS 头文件触发自有目标 -Werror。
-if(DM_ENABLE_TLS)
+if(DM_ENABLE_TLS OR DM_EXT_CRYPTO)
   set(ENABLE_TESTING OFF CACHE BOOL "" FORCE)
   set(ENABLE_PROGRAMS OFF CACHE BOOL "" FORCE)
   set(MBEDTLS_FATAL_WARNINGS OFF CACHE BOOL "" FORCE)
@@ -124,6 +140,14 @@ endfunction()
 # 项目库:dm(共享 + 静态)
 # ----------------------------------------------------------------------------
 add_subdirectory(core/dm)
+
+# ----------------------------------------------------------------------------
+# 同级可选扩展(public/ext/, 默认全 OFF, 仅在启用任一 DM_EXT_* 开关时引入)
+# ----------------------------------------------------------------------------
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ext/CMakeLists.txt" AND
+   (DM_EXT_HTTP OR DM_EXT_SQLITE OR DM_EXT_JSON OR DM_EXT_CRYPTO OR DM_EXT_PROC))
+  add_subdirectory(ext)
+endif()
 
 # ----------------------------------------------------------------------------
 # 插件侧交付件(dm_plug 插件库 + 可选 cmddm 调试主机)

@@ -260,20 +260,57 @@ def cmd_check() -> None:
 
 
 def _collect_lint_files() -> list:
-    """收集核心(dm)/插件(plug)/应用(src)全部自有手写 .c(排除自动生成 adapter.c 与第三方 libuv/dm-uvtest)。"""
+    """收集核心(dm)/插件(plug)/应用(src)及 compile_commands.json 中已启用的 public/ext/*/src/**/*.c。"""
+    import json
+
     roots = (
         ROOT_DIR / "public" / "core" / "dm" / "src",
         ROOT_DIR / "public" / "plug",
         ROOT_DIR / "src",
     )
     skip = {(ROOT_DIR / "public" / "core" / "dm" / "src" / "adapter" / "adapter.c").resolve()}
+    seen = set()
     files = []
     for base in roots:
         if not base.is_dir():
             continue
         for p in sorted(base.rglob("*.c")):
-            if p.resolve() not in skip:
+            rp = p.resolve()
+            if rp not in skip and rp not in seen:
+                seen.add(rp)
                 files.append(p)
+    # 若当前构建启用了 public/ext/*，从 compile_commands.json 自动纳管已启用的自有 ext .c（排除 third_party/）
+    cc_path = BUILD_DIR / "compile_commands.json"
+    ext_root = (ROOT_DIR / "public" / "ext").resolve()
+    ext_tp = (ROOT_DIR / "public" / "ext" / "third_party").resolve()
+    if cc_path.is_file() and ext_root.is_dir():
+        try:
+            entries = json.loads(cc_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            entries = []
+        ext_files = []
+        for ent in entries:
+            fp_raw = ent.get("file", "")
+            if not fp_raw:
+                continue
+            fp = Path(fp_raw)
+            if not fp.is_absolute():
+                fp = Path(ent.get("directory", str(BUILD_DIR))) / fp
+            rp = fp.resolve()
+            if rp.suffix != ".c" or not rp.is_file() or rp in seen:
+                continue
+            try:
+                rp.relative_to(ext_root)
+            except ValueError:
+                continue
+            try:
+                rp.relative_to(ext_tp)
+                continue
+            except ValueError:
+                pass
+            seen.add(rp)
+            ext_files.append(rp)
+        files.extend(sorted(ext_files))
     return files
 
 

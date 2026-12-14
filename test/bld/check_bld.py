@@ -3,10 +3,11 @@
 """
 DM_simple 构建、编码规范与五层架构依赖自动门禁（22 项静态检查）。
 用法：
-  python3 build.py check                      运行全部 22 项门禁
-  python3 test/bld/check_bld.py               运行全部 22 项门禁
-  python3 test/bld/check_bld.py --layer       仅运行 T-LAYER-01 静态层级依赖卡口
-  python3 test/bld/check_bld.py --self-test   运行 T-LAYER-01/T-RULE-06 红线拦截与合法跨层放行自测
+  python3 build.py check                             运行全部 22 项门禁
+  python3 test/bld/check_bld.py                      运行全部 22 项门禁
+  python3 test/bld/check_bld.py --root <path>        以指定消费仓根目录运行门禁
+  python3 test/bld/check_bld.py --layer [--root <p>] 仅运行 T-LAYER-01 静态层级依赖卡口
+  python3 test/bld/check_bld.py --self-test          运行 T-LAYER-01/T-RULE-06 红线拦截与合法跨层放行自测
 
 检查项：
   T-BLD-03    DM（public/core/dm）里不含上层业务词
@@ -19,7 +20,7 @@ DM_simple 构建、编码规范与五层架构依赖自动门禁（22 项静态�
   T-BLD-11    主代码目录（public/core/dm, public/plug, src）严禁混入测试文件、测试头或测试条件宏
   T-LOG-16    dm 核心与 src 中禁止裸打印（printf / puts / fprintf(stdout)）
   T-RULE-01   dm / plug / src 单个手写 .c 文件不超过 2200 行
-  T-RULE-02   src/ 中仅 src/plat/ 允许出现 OS 平台宏（_WIN32 / __APPLE__ / __linux__）
+  T-RULE-02   src/ 与 public/ext/*/src/ 中仅 plat/ 目录允许出现 OS 平台宏（_WIN32 / __APPLE__ / __linux__）
   T-RULE-03   禁止危险 C 字符串函数、位运算大小写比较（| 0x20）与裸 += snprintf（含跨行）
   T-RULE-04   src/ 中禁止直调系统 malloc/calloc/realloc/strdup/free（须用 dm_*）
   T-RULE-05   dm / plug / src 单函数体不超过 150 行
@@ -42,8 +43,10 @@ import subprocess
 import sys
 import tempfile
 
-ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+SCRIPT_ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+ROOT = SCRIPT_ROOT
 DM_CORE = os.path.join(ROOT, "public", "core", "dm")
+EXT = os.path.join(ROOT, "public", "ext")
 PLUG = os.path.join(ROOT, "public", "plug")
 SRC = os.path.join(ROOT, "src")
 TEST = os.path.join(ROOT, "test")
@@ -57,6 +60,7 @@ GEN_ADAPTER_FILES = frozenset((
 FORMAT_GLOBS = [
     "public/core/dm/*.c", "public/core/dm/*.h",
     "public/core/mbedtls_user_config.h",
+    "public/ext/*.c", "public/ext/*.h",
     "public/plug/*.c", "public/plug/*.h",
     "src/*.c", "src/*.h",
     "test/*.c", "test/*.h",
@@ -64,12 +68,14 @@ FORMAT_GLOBS = [
     ":(exclude)public/core/dm/src/adapter/adapter.c",
     ":(exclude)public/core/libuv/*",
     ":(exclude)public/core/mbedtls/*",
+    ":(exclude)public/ext/third_party/*",
     ":(exclude)test/dm-uvtest/*",
 ]
 
 THIRD_PARTY_PREFIXES = (
     "public/core/libuv/",
     "public/core/mbedtls/",
+    "public/ext/third_party/",
     "test/dm-uvtest/",
 )
 
@@ -113,6 +119,8 @@ def our_files(base, exts=(".c", ".h"), skip_gen=True, root=ROOT):
         rdir = rel(dirpath, root=root)
         if rdir == "public/core":
             dirs[:] = [d for d in dirs if d not in ("libuv", "mbedtls")]
+        elif rdir == "public/ext":
+            dirs[:] = [d for d in dirs if d != "third_party"]
         for name in sorted(files):
             if not name.endswith(exts):
                 continue
@@ -206,28 +214,52 @@ def _flatten_header_top(raw_txt):
     return "".join(top_chars)
 
 
-def check_words(dm_core=DM_CORE):
+def check_words(dm_core=None, root=None):
+    root = ROOT if root is None else root
+    dm_core = os.path.join(root, "public", "core", "dm") if dm_core is None else dm_core
     bad = []
     word = re.compile(r"\b(chat|harness|bot)\b", re.I)
-    for path in our_files(dm_core):
+    for path in our_files(dm_core, root=root):
         with open(path, encoding="utf-8", errors="replace") as f:
             for no, line in enumerate(f, 1):
                 if word.search(line):
-                    bad.append(f"{rel(path)}:{no}: {line.strip()}")
+                    bad.append(f"{rel(path, root=root)}:{no}: {line.strip()}")
     return bad
 
 
-def check_format():
+def check_format(root=None):
+    root = ROOT if root is None else root
     if shutil.which(CLANG_FORMAT) is None:
         return [f"SKIP/MISSING: clang-format binary not found ({CLANG_FORMAT})"]
-    res = subprocess.run(
-        ["git", "ls-files", "--cached", "--others", "--exclude-standard"] + FORMAT_GLOBS,
-        cwd=ROOT, capture_output=True, text=True, check=True,
-    )
-    files = [f for f in res.stdout.splitlines() if f and os.path.isfile(os.path.join(ROOT, f))]
+    in_git = subprocess.run(
+        ["git", "rev-parse", "--is-inside-work-tree"],
+        cwd=root, capture_output=True, text=True,
+    ).returncode == 0
+    if in_git:
+        res = subprocess.run(
+            ["git", "ls-files", "--cached", "--others", "--exclude-standard"] + FORMAT_GLOBS,
+            cwd=root, capture_output=True, text=True, check=True,
+        )
+        files = [f for f in res.stdout.splitlines() if f and os.path.isfile(os.path.join(root, f))]
+    else:
+        files = []
+        for base in (
+            os.path.join(root, "public", "core", "dm"),
+            os.path.join(root, "public", "ext"),
+            os.path.join(root, "public", "plug"),
+            os.path.join(root, "src"),
+            os.path.join(root, "test"),
+        ):
+            for p in our_files(base, exts=(".c", ".h"), skip_gen=True, root=root):
+                files.append(rel(p, root=root))
     if not files:
         return []
-    out = subprocess.run([CLANG_FORMAT, "--dry-run", "--Werror"] + files, cwd=ROOT,
+    style_arg = []
+    if not os.path.isfile(os.path.join(root, ".clang-format")):
+        fallback_cfg = os.path.join(SCRIPT_ROOT, ".clang-format")
+        if os.path.isfile(fallback_cfg):
+            style_arg = [f"--style=file:{fallback_cfg}"]
+    out = subprocess.run([CLANG_FORMAT, "--dry-run", "--Werror"] + style_arg + files, cwd=root,
                          capture_output=True, text=True)
     msgs = [l for l in out.stderr.splitlines() if "warning:" in l or "error:" in l]
     if out.returncode != 0 and not msgs:
@@ -235,7 +267,8 @@ def check_format():
     return msgs
 
 
-def check_static_prefix(root=ROOT):
+def check_static_prefix(root=None):
+    root = ROOT if root is None else root
     bad = []
     # 剥除函数体后匹配顶层非 inline static 函数（含跨行返回类型与声明），排除函数指针变量 (*name)
     sig = re.compile(
@@ -249,6 +282,7 @@ def check_static_prefix(root=ROOT):
     ))
     targets = (
         (os.path.join(root, "public", "core", "dm"), "dm__"),
+        (os.path.join(root, "public", "ext"), "dm__"),
         (os.path.join(root, "public", "plug", "dm_plug"), "dm__plug_"),
         (os.path.join(root, "public", "plug", "cmddm"), "dm__cmddm_"),
     )
@@ -274,42 +308,60 @@ def check_static_prefix(root=ROOT):
     return bad
 
 
-def check_includes(dm_core=DM_CORE):
+def check_includes(dm_core=None, root=None):
+    root = ROOT if root is None else root
+    dm_core = os.path.join(root, "public", "core", "dm") if dm_core is None else dm_core
     bad = []
     inc = re.compile(r'#\s*include\s*[<"]([^>"]+)[>"]')
-    for path in our_files(dm_core):
+    for path in our_files(dm_core, root=root):
         for no, line in code_lines(path):
             m = inc.search(line)
             if m and re.match(
                 r"(\.\./)*(plug|src)/|^(plug|cmddm|dm_plug)/|^(?:plug|plug_client|cmddm|cmddm_internal)\.h$",
                 m.group(1),
             ):
-                bad.append(f"{rel(path)}:{no}: {line.strip()}")
+                bad.append(f"{rel(path, root=root)}:{no}: {line.strip()}")
     return bad
 
 
-def check_prints(bases=(DM_CORE, SRC)):
+def check_prints(bases=None, root=None):
+    root = ROOT if root is None else root
+    if bases is None:
+        bases = (
+            os.path.join(root, "public", "core", "dm"),
+            os.path.join(root, "public", "ext"),
+            os.path.join(root, "src"),
+        )
     bad = []
     pat = re.compile(r"\b(printf|puts)\s*\(|fprintf\s*\(\s*stdout")
     for base in bases:
-        for path in our_files(base):
+        for path in our_files(base, root=root):
             for no, line in code_lines(path, blank_strings=True):
                 if pat.search(line):
-                    bad.append(f"{rel(path)}:{no}: {line.strip()}")
+                    bad.append(f"{rel(path, root=root)}:{no}: {line.strip()}")
     return bad
 
 
-def check_lf_eol(bases=(DM_CORE, PLUG, SRC, TEST)):
+def check_lf_eol(bases=None, root=None):
+    root = ROOT if root is None else root
+    if bases is None:
+        bases = (
+            os.path.join(root, "public", "core", "dm"),
+            os.path.join(root, "public", "ext"),
+            os.path.join(root, "public", "plug"),
+            os.path.join(root, "src"),
+            os.path.join(root, "test"),
+        )
     bad = []
-    extra = [os.path.join(ROOT, "public", "core", "mbedtls_user_config.h")]
+    extra = [os.path.join(root, "public", "core", "mbedtls_user_config.h")]
     paths = []
     for base in bases:
-        paths.extend(our_files(base, exts=(".c", ".h"), skip_gen=False))
+        paths.extend(our_files(base, exts=(".c", ".h"), skip_gen=False, root=root))
     for p in extra:
         if os.path.isfile(p):
             paths.append(p)
     for path in paths:
-        rpath = rel(path)
+        rpath = rel(path, root=root)
         with open(path, "rb") as f:
             data = f.read()
         if data.startswith(b"\xef\xbb\xbf"):
@@ -319,17 +371,26 @@ def check_lf_eol(bases=(DM_CORE, PLUG, SRC, TEST)):
     return bad
 
 
-def check_file_banners(bases=(DM_CORE, PLUG, SRC, TEST)):
+def check_file_banners(bases=None, root=None):
+    root = ROOT if root is None else root
+    if bases is None:
+        bases = (
+            os.path.join(root, "public", "core", "dm"),
+            os.path.join(root, "public", "ext"),
+            os.path.join(root, "public", "plug"),
+            os.path.join(root, "src"),
+            os.path.join(root, "test"),
+        )
     bad = []
-    extra = [os.path.join(ROOT, "public", "core", "mbedtls_user_config.h")]
+    extra = [os.path.join(root, "public", "core", "mbedtls_user_config.h")]
     paths = []
     for base in bases:
-        paths.extend(our_files(base, exts=(".c", ".h"), skip_gen=True))
+        paths.extend(our_files(base, exts=(".c", ".h"), skip_gen=True, root=root))
     for p in extra:
         if os.path.isfile(p):
             paths.append(p)
     for path in paths:
-        rpath = rel(path)
+        rpath = rel(path, root=root)
         with open(path, encoding="utf-8", errors="replace") as f:
             lines = f.read().splitlines()
         head = "\n".join(lines[:20])
@@ -343,53 +404,78 @@ def check_file_banners(bases=(DM_CORE, PLUG, SRC, TEST)):
     return bad
 
 
-def check_file_lines(bases=(DM_CORE, SRC, PLUG)):
+def check_file_lines(bases=None, root=None):
+    root = ROOT if root is None else root
+    if bases is None:
+        bases = (
+            os.path.join(root, "public", "core", "dm"),
+            os.path.join(root, "public", "ext"),
+            os.path.join(root, "src"),
+            os.path.join(root, "public", "plug"),
+        )
     bad = []
     for base in bases:
-        for path in our_files(base, exts=(".c",)):
+        for path in our_files(base, exts=(".c",), root=root):
             with open(path, encoding="utf-8", errors="replace") as f:
                 text = f.read()
             if "DM_ALLOW_LONG_FILE" in text:
                 continue
             count = len(text.splitlines())
             if count > MAX_C_LINES:
-                bad.append(f"{rel(path)}: {count} lines (limit {MAX_C_LINES})")
+                bad.append(f"{rel(path, root=root)}: {count} lines (limit {MAX_C_LINES})")
     return bad
 
 
-def check_os_macros(src=SRC):
+def check_os_macros(src=None, root=None):
+    root = ROOT if root is None else root
+    bases = [os.path.join(root, "src"), os.path.join(root, "public", "ext")] if src is None else [src]
     bad = []
     pat = re.compile(r"#\s*(if|ifdef|ifndef|elif)\b.*\b(_WIN32|WIN32|__APPLE__|__linux__)\b")
-    for path in our_files(src):
-        rpath = rel(path)
-        if rpath.startswith("src/plat/"):
+    for base in bases:
+        if not os.path.isdir(base):
             continue
-        for no, line in code_lines(path, blank_strings=True):
-            if pat.search(line):
-                bad.append(f"{rpath}:{no}: {line.strip()}")
+        for path in our_files(base, root=root):
+            rpath = rel(path, root=root)
+            if rpath.startswith("src/plat/"):
+                continue
+            if rpath.startswith("public/ext/"):
+                parts = rpath.split("/")
+                if len(parts) < 5 or parts[3] != "src" or parts[4] == "plat":
+                    continue
+            for no, line in code_lines(path, blank_strings=True):
+                if pat.search(line):
+                    bad.append(f"{rpath}:{no}: {line.strip()}")
     return bad
 
 
-def check_unsafe_c(bases=(DM_CORE, PLUG, SRC)):
+def check_unsafe_c(bases=None, root=None):
+    root = ROOT if root is None else root
+    if bases is None:
+        bases = (
+            os.path.join(root, "public", "core", "dm"),
+            os.path.join(root, "public", "ext"),
+            os.path.join(root, "public", "plug"),
+            os.path.join(root, "src"),
+        )
     bad = []
     banned = re.compile(r"\b(strcpy|strcat|sprintf|vsprintf|gets)\s*\(")
     bithack = re.compile(r"(?:\|\s*=?\s*0[xX]20[uUlL]*\b|\b0[xX]20[uUlL]*\s*\|)")
     bare_snprintf_add = re.compile(r"\+=\s*(?:\([^)]*\)\s*)?v?snprintf\s*\(", re.S)
     for base in bases:
-        for path in our_files(base):
+        for path in our_files(base, root=root):
             with open(path, encoding="utf-8", errors="replace") as f:
                 raw = f.read()
             clean = strip_comments(raw, blank_strings=True)
             lines = clean.split("\n")
             for no, line in enumerate(lines, 1):
                 if banned.search(line):
-                    bad.append(f"{rel(path)}:{no}: banned function -> {line.strip()}")
+                    bad.append(f"{rel(path, root=root)}:{no}: banned function -> {line.strip()}")
                 elif bithack.search(line):
-                    bad.append(f"{rel(path)}:{no}: unsafe '| 0x20' case-fold -> {line.strip()}")
+                    bad.append(f"{rel(path, root=root)}:{no}: unsafe '| 0x20' case-fold -> {line.strip()}")
             for m in bare_snprintf_add.finditer(clean):
                 no = clean.count("\n", 0, m.start()) + 1
                 snippet = " ".join(m.group(0).split())
-                bad.append(f"{rel(path)}:{no}: bare '+= snprintf' -> {snippet}")
+                bad.append(f"{rel(path, root=root)}:{no}: bare '+= snprintf' -> {snippet}")
     return bad
 
 
@@ -404,6 +490,7 @@ def check_raw_malloc(bases=None, root=ROOT):
         bases = (
             os.path.join(root, "src"),
             os.path.join(root, "public", "core", "dm"),
+            os.path.join(root, "public", "ext"),
         )
     bad = []
     pat = re.compile(r"\b(malloc|calloc|realloc|strdup|free)\s*\(")
@@ -422,6 +509,7 @@ def check_func_lines(bases=None, root=ROOT):
     if bases is None:
         bases = (
             os.path.join(root, "public", "core", "dm"),
+            os.path.join(root, "public", "ext"),
             os.path.join(root, "src"),
             os.path.join(root, "public", "plug"),
         )
@@ -500,7 +588,21 @@ DM_UV_BRIDGE_SYMS = {
 MBEDTLS_LEAK_WHITELIST = frozenset((
     "public/plug/dm_plug/src/plug_client.c",
     "public/core/dm/src/link/proto/tls.c",
+    "public/ext/crypto/src/crypto.c",
 ))
+
+
+def _ext_pub_inc_dirs(root):
+    out = []
+    ext_root = os.path.join(root, "public", "ext")
+    if os.path.isdir(ext_root):
+        for mod in sorted(os.listdir(ext_root)):
+            if mod == "third_party":
+                continue
+            inc_d = os.path.join(ext_root, mod, "include")
+            if os.path.isdir(inc_d):
+                out.append(inc_d)
+    return out
 
 
 def check_no_uv_leak(bases=None, pub_inc_bases=None, mbedtls_bases=None, root=ROOT):
@@ -510,14 +612,18 @@ def check_no_uv_leak(bases=None, pub_inc_bases=None, mbedtls_bases=None, root=RO
             os.path.join(root, "public", "plug"),
             os.path.join(root, "public", "core", "dm", "include"),
             os.path.join(root, "public", "core", "dm", "src"),
+            os.path.join(root, "public", "ext"),
         )
     if pub_inc_bases is None:
-        pub_inc_bases = (os.path.join(root, "public", "core", "dm", "include"),)
+        pub_inc_bases = tuple(
+            [os.path.join(root, "public", "core", "dm", "include")] + _ext_pub_inc_dirs(root)
+        )
     if mbedtls_bases is None:
         mbedtls_bases = (
             os.path.join(root, "src"),
             os.path.join(root, "public", "plug"),
             os.path.join(root, "public", "core", "dm"),
+            os.path.join(root, "public", "ext"),
         )
     all_pub_inc_bases = list(pub_inc_bases)
     plug_root = os.path.join(root, "public", "plug")
@@ -540,6 +646,10 @@ def check_no_uv_leak(bases=None, pub_inc_bases=None, mbedtls_bases=None, root=RO
         r'#\s*include\s*[<"](?:[^>"]*/)?(?:mbedtls|psa)/[^>"]+\.h[>"]'
     )
     mbedtls_sym = re.compile(r"\b(?:mbedtls|MBEDTLS|psa|PSA)_[A-Za-z0-9_]+")
+    inc_ext_3p = re.compile(
+        r'#\s*include\s*[<"](?:[^>"]*/)?(?:llhttp|sqlite3|sqlite3ext|yyjson|monocypher|monocypher-ed25519)\.h[>"]',
+        re.I,
+    )
     inc_sys_leak = re.compile(
         r'#\s*include\s*[<"]'
         r'(?:winsock\.h|winsock2\.h|ws2tcpip\.h|ws2def\.h|windows\.h|winbase\.h|'
@@ -582,9 +692,12 @@ def check_no_uv_leak(bases=None, pub_inc_bases=None, mbedtls_bases=None, root=RO
                     bad.append(f"{rpath}:{no}: forbidden mbedtls_*/MBEDTLS_*/psa_*/PSA_* symbol -> {line.strip()}")
     for base in pub_inc_bases:
         for path in our_files(base, root=root):
+            rpath = rel(path, root=root)
             for no, line in code_lines(path, blank_strings=False, splice=True):
                 if inc_sys_leak.search(line):
-                    bad.append(f"{rel(path, root=root)}:{no}: forbidden OS header in public include -> {line.strip()}")
+                    bad.append(f"{rpath}:{no}: forbidden OS header in public include -> {line.strip()}")
+                if inc_ext_3p.search(line):
+                    bad.append(f"{rpath}:{no}: forbidden ext 3rd-party header in public include -> {line.strip()}")
     for base in all_pub_inc_bases:
         for path in our_files(base, exts=(".h",), skip_gen=True, root=root):
             rpath = rel(path, root=root)
@@ -601,6 +714,7 @@ def check_global_prefix(bases=None, root=ROOT):
     if bases is None:
         bases = (
             os.path.join(root, "public", "core", "dm"),
+            os.path.join(root, "public", "ext"),
             os.path.join(root, "src"),
             os.path.join(root, "public", "plug"),
         )
@@ -653,14 +767,15 @@ def check_global_prefix(bases=None, root=ROOT):
     return bad
 
 
-def check_param_direction(bases=None):
+def check_param_direction(bases=None, root=None):
+    root = ROOT if root is None else root
     if bases is None:
         bases = [
-            os.path.join(DM_CORE, "include"),
-            os.path.join(PLUG, "cmddm", "include"),
-            os.path.join(PLUG, "dm_plug", "include"),
-            SRC,
-        ]
+            os.path.join(root, "public", "core", "dm", "include"),
+            os.path.join(root, "public", "plug", "cmddm", "include"),
+            os.path.join(root, "public", "plug", "dm_plug", "include"),
+            os.path.join(root, "src"),
+        ] + _ext_pub_inc_dirs(root)
     bad = []
     decl_re = re.compile(
         r"^(?!\s*typedef\b)\s*(?:DM_API\s+)?[A-Za-z_][\w\s\*]*?\b([A-Za-z_]\w*)\s*"
@@ -669,7 +784,7 @@ def check_param_direction(bases=None):
     )
     dir_re = re.compile(r"^(?:dm_in|dm_out|dm_io)\b")
     for base in bases:
-        for path in our_files(base, exts=(".h",)):
+        for path in our_files(base, exts=(".h",), root=root):
             with open(path, encoding="utf-8", errors="replace") as f:
                 raw_txt = _strip_preprocessor(strip_extern_c(strip_comments(f.read(), blank_strings=True)))
             txt = _flatten_header_top(raw_txt)
@@ -696,7 +811,7 @@ def check_param_direction(bases=None):
                     parts.append("".join(cur).strip())
                 missing = [pt for pt in parts if pt and pt != "..." and not dir_re.match(pt)]
                 if missing:
-                    bad.append(f"{rel(path)}: {name}() missing dm_in/dm_out/dm_io on {missing[0]!r}")
+                    bad.append(f"{rel(path, root=root)}: {name}() missing dm_in/dm_out/dm_io on {missing[0]!r}")
     return bad
 
 
@@ -776,6 +891,7 @@ def check_nesting_depth(bases=None, root=ROOT):
     if bases is None:
         bases = (
             os.path.join(root, "public", "core", "dm"),
+            os.path.join(root, "public", "ext"),
             os.path.join(root, "src"),
             os.path.join(root, "public", "plug"),
         )
@@ -826,6 +942,7 @@ def check_control_braces(bases=None, root=ROOT):
     if bases is None:
         bases = (
             os.path.join(root, "public", "core", "dm"),
+            os.path.join(root, "public", "ext"),
             os.path.join(root, "src"),
             os.path.join(root, "public", "plug"),
         )
@@ -875,12 +992,14 @@ def check_control_braces(bases=None, root=ROOT):
     return bad
 
 
-def check_max_params(bases=None):
+def check_max_params(bases=None, root=None):
+    root = ROOT if root is None else root
     if bases is None:
         bases = [
-            os.path.join(DM_CORE, "include"),
-            PLUG,
-            SRC,
+            os.path.join(root, "public", "core", "dm", "include"),
+            os.path.join(root, "public", "ext"),
+            os.path.join(root, "public", "plug"),
+            os.path.join(root, "src"),
         ]
     bad = []
     decl_re = re.compile(
@@ -889,7 +1008,7 @@ def check_max_params(bases=None):
         re.M,
     )
     for base in bases:
-        for path in our_files(base, exts=(".h",)):
+        for path in our_files(base, exts=(".h",), root=root):
             with open(path, encoding="utf-8", errors="replace") as f:
                 raw_txt = _strip_preprocessor(strip_extern_c(strip_comments(f.read(), blank_strings=True)))
             txt = _flatten_header_top(raw_txt)
@@ -918,7 +1037,7 @@ def check_max_params(bases=None):
                 if len(parts) > MAX_FUNC_PARAMS:
                     line_no = txt.count("\n", 0, m.start()) + 1
                     bad.append(
-                        f"{rel(path)}:{line_no}: {name}() has {len(parts)} params "
+                        f"{rel(path, root=root)}:{line_no}: {name}() has {len(parts)} params "
                         f"(limit {MAX_FUNC_PARAMS}; pack into struct)"
                     )
     return bad
@@ -1053,17 +1172,17 @@ def check_layers(root=ROOT):
     cmddm_dir = os.path.join(root, "public", "plug", "cmddm")
     app_src = os.path.join(root, "src")
 
-    # 0) adapter/: 禁止包含 infra / service / link / scenario / dm/{mem,log,tlv,list,hash,rbtree,frame,flock,sha256,fs_util,link,link_tls,gather,sys_proto,mod}.h / plug / src
+    # 0) adapter/: 禁止包含 infra / service / link / scenario / dm/{mem,log,tlv,list,hash,rbtree,frame,flock,sha256,fs_util,link,link_ipc,link_tls,gather,sys_proto,mod}.h / plug / src
     adapter_target_forbid = re.compile(
         r"(?:^|/)(?:infra|service|link|scenario|plug|dm_plug|cmddm)/"
-        r"|(?:^|/)dm/(?:mem|log|tlv|list|hash|rbtree|frame|flock|sha256|fs_util|link|link_tls|gather|sys_proto|mod)\.h$"
+        r"|(?:^|/)dm/(?:mem|log|tlv|list|hash|rbtree|frame|flock|sha256|fs_util|link|link_ipc|link_tls|gather|sys_proto|mod)\.h$"
         r"|(?:^|/)(?:plug|plug_client|cmddm|cmddm_internal)\.h$"
         r"|^(?:\.\./)*src/"
     )
     adapter_resolved_forbid = re.compile(
         r"^(?:src|public/plug)/"
         r"|^public/core/dm/src/(?:infra|service|link|scenario)/"
-        r"|^public/core/dm/include/dm/(?:mem|log|tlv|list|hash|rbtree|frame|flock|sha256|fs_util|link|link_tls|gather|sys_proto|mod)\.h$"
+        r"|^public/core/dm/include/dm/(?:mem|log|tlv|list|hash|rbtree|frame|flock|sha256|fs_util|link|link_ipc|link_tls|gather|sys_proto|mod)\.h$"
     )
     for path in our_files(os.path.join(dm_src, "adapter"), skip_gen=False, root=root):
         rpath = rel(path, root=root)
@@ -1071,17 +1190,17 @@ def check_layers(root=ROOT):
             if _match_layer_forbid(adapter_target_forbid, adapter_resolved_forbid, target, resolved):
                 bad.append(f"{rpath}:{no}: [adapter] forbidden include '{target}' -> {raw}")
 
-    # 1) infra/: 禁止包含 service / link / scenario / dm/{link,link_tls,gather,sys_proto,mod}.h / plug / src
+    # 1) infra/: 禁止包含 service / link / scenario / dm/{link,link_ipc,link_tls,gather,sys_proto,mod}.h / plug / src
     infra_target_forbid = re.compile(
         r"(?:^|/)(?:service|link|scenario|plug|dm_plug|cmddm)/"
-        r"|(?:^|/)dm/(?:link|link_tls|gather|sys_proto|mod)\.h$"
+        r"|(?:^|/)dm/(?:link|link_ipc|link_tls|gather|sys_proto|mod)\.h$"
         r"|(?:^|/)(?:plug|plug_client|cmddm|cmddm_internal)\.h$"
         r"|^(?:\.\./)*src/"
     )
     infra_resolved_forbid = re.compile(
         r"^(?:src|public/plug)/"
         r"|^public/core/dm/src/(?:service|link|scenario)/"
-        r"|^public/core/dm/include/dm/(?:link|link_tls|gather|sys_proto|mod)\.h$"
+        r"|^public/core/dm/include/dm/(?:link|link_ipc|link_tls|gather|sys_proto|mod)\.h$"
     )
     for path in our_files(os.path.join(dm_src, "infra"), skip_gen=True, root=root):
         rpath = rel(path, root=root)
@@ -1089,17 +1208,17 @@ def check_layers(root=ROOT):
             if _match_layer_forbid(infra_target_forbid, infra_resolved_forbid, target, resolved):
                 bad.append(f"{rpath}:{no}: [infra] forbidden include '{target}' -> {raw}")
 
-    # 2) dm/src/service/: 允许直调 infra/adapter，禁止包含 link / scenario / dm/{link,link_tls,sys_proto,mod}.h / plug / src
+    # 2) dm/src/service/: 允许直调 infra/adapter，禁止包含 link / scenario / dm/{link,link_ipc,link_tls,sys_proto,mod}.h / plug / src
     dm_svc_target_forbid = re.compile(
         r"(?:^|/)(?:link|scenario|plug|dm_plug|cmddm)/"
-        r"|(?:^|/)dm/(?:link|link_tls|sys_proto|mod)\.h$"
+        r"|(?:^|/)dm/(?:link|link_ipc|link_tls|sys_proto|mod)\.h$"
         r"|(?:^|/)(?:plug|plug_client|cmddm|cmddm_internal)\.h$"
         r"|^(?:\.\./)*src/"
     )
     dm_svc_resolved_forbid = re.compile(
         r"^(?:src|public/plug)/"
         r"|^public/core/dm/src/(?:link|scenario)/"
-        r"|^public/core/dm/include/dm/(?:link|link_tls|sys_proto|mod)\.h$"
+        r"|^public/core/dm/include/dm/(?:link|link_ipc|link_tls|sys_proto|mod)\.h$"
     )
     for path in our_files(os.path.join(dm_src, "service"), skip_gen=True, root=root):
         rpath = rel(path, root=root)
@@ -1109,7 +1228,7 @@ def check_layers(root=ROOT):
 
     # 3) dm/src/link/: 允许直调 infra/adapter/service，禁止包含 scenario / dm/mod.h / plug / src；
     #    且 link 内核与 proto/ 协议插件严格解耦：
-    #      - link/*.{c,h}（proto/ 之外）严禁包含 proto/* 具体实现/私有头及 dm/link_tls.h；
+    #      - link/*.{c,h}（proto/ 之外）严禁包含 proto/* 具体实现/私有头及 dm/{link_ipc,link_tls}.h；
     #      - link/proto/* 严禁互含其他 proto/*.c 或兄弟协议头，仅允许 proto/stream.h、自身同名头及 ../link_internal.h。
     link_target_forbid = re.compile(
         r"(?:^|/)(?:scenario|plug|dm_plug|cmddm)/"
@@ -1124,11 +1243,11 @@ def check_layers(root=ROOT):
     )
     link_core_proto_target_forbid = re.compile(
         r"(?:^|/)proto/"
-        r"|(?:^|/)dm/link_tls\.h$"
+        r"|(?:^|/)dm/(?:link_ipc|link_tls)\.h$"
     )
     link_core_proto_resolved_forbid = re.compile(
         r"^public/core/dm/src/link/proto/"
-        r"|^public/core/dm/include/dm/link_tls\.h$"
+        r"|^public/core/dm/include/dm/(?:link_ipc|link_tls)\.h$"
     )
     for path in our_files(os.path.join(dm_src, "link"), skip_gen=True, root=root):
         rpath = rel(path, root=root)
@@ -1154,6 +1273,17 @@ def check_layers(root=ROOT):
                     ):
                         bad.append(
                             f"{rpath}:{no}: [link/proto] non-tls proto must not include '{target}' -> {raw}"
+                        )
+                        continue
+                if rpath != "public/core/dm/src/link/proto/ipc.c":
+                    if _match_layer_forbid(
+                        re.compile(r"(?:^|/)dm/link_ipc\.h$"),
+                        re.compile(r"^public/core/dm/include/dm/link_ipc\.h$"),
+                        target,
+                        resolved,
+                    ):
+                        bad.append(
+                            f"{rpath}:{no}: [link/proto] non-ipc proto must not include '{target}' -> {raw}"
                         )
                         continue
                 if delim == '"' and resolved is not None:
@@ -1184,14 +1314,16 @@ def check_layers(root=ROOT):
         r"|^(?:\.\./)*src/"
     )
     dm_inc_upper_forbid_r = re.compile(r"^(?:src|public/plug)/")
-    dm_inc_infra_forbid_t = re.compile(r"(?:^|/)dm/(?:gather|link|link_tls|mod)\.h$")
-    dm_inc_infra_forbid_r = re.compile(r"^public/core/dm/include/dm/(?:gather|link|link_tls|mod)\.h$")
-    dm_inc_gather_forbid_t = re.compile(r"(?:^|/)dm/(?:link|link_tls|mod)\.h$")
-    dm_inc_gather_forbid_r = re.compile(r"^public/core/dm/include/dm/(?:link|link_tls|mod)\.h$")
-    dm_inc_link_forbid_t = re.compile(r"(?:^|/)dm/(?:link_tls|mod)\.h$")
-    dm_inc_link_forbid_r = re.compile(r"^public/core/dm/include/dm/(?:link_tls|mod)\.h$")
-    dm_inc_tls_forbid_t = re.compile(r"(?:^|/)dm/(?:gather|mod)\.h$")
-    dm_inc_tls_forbid_r = re.compile(r"^public/core/dm/include/dm/(?:gather|mod)\.h$")
+    dm_inc_infra_forbid_t = re.compile(r"(?:^|/)dm/(?:gather|link|link_ipc|link_tls|mod)\.h$")
+    dm_inc_infra_forbid_r = re.compile(r"^public/core/dm/include/dm/(?:gather|link|link_ipc|link_tls|mod)\.h$")
+    dm_inc_gather_forbid_t = re.compile(r"(?:^|/)dm/(?:link|link_ipc|link_tls|mod)\.h$")
+    dm_inc_gather_forbid_r = re.compile(r"^public/core/dm/include/dm/(?:link|link_ipc|link_tls|mod)\.h$")
+    dm_inc_link_forbid_t = re.compile(r"(?:^|/)dm/(?:link_ipc|link_tls|mod)\.h$")
+    dm_inc_link_forbid_r = re.compile(r"^public/core/dm/include/dm/(?:link_ipc|link_tls|mod)\.h$")
+    dm_inc_tls_forbid_t = re.compile(r"(?:^|/)dm/(?:gather|link_ipc|mod)\.h$")
+    dm_inc_tls_forbid_r = re.compile(r"^public/core/dm/include/dm/(?:gather|link_ipc|mod)\.h$")
+    dm_inc_ipc_forbid_t = re.compile(r"(?:^|/)dm/(?:gather|link_tls|mod)\.h$")
+    dm_inc_ipc_forbid_r = re.compile(r"^public/core/dm/include/dm/(?:gather|link_tls|mod)\.h$")
     dm_inc_infra_hdrs = frozenset((
         "public/core/dm/include/dm/type.h",
         "public/core/dm/include/dm/version.h",
@@ -1231,6 +1363,9 @@ def check_layers(root=ROOT):
             elif rpath == "public/core/dm/include/dm/link_tls.h":
                 if _match_layer_forbid(dm_inc_tls_forbid_t, dm_inc_tls_forbid_r, target, resolved):
                     bad.append(f"{rpath}:{no}: [dm/include] link_tls.h must not include '{target}' -> {raw}")
+            elif rpath == "public/core/dm/include/dm/link_ipc.h":
+                if _match_layer_forbid(dm_inc_ipc_forbid_t, dm_inc_ipc_forbid_r, target, resolved):
+                    bad.append(f"{rpath}:{no}: [dm/include] link_ipc.h must not include '{target}' -> {raw}")
 
     # 3c) public/core/dm/src/scenario/: DM 内置系统场景层（与 src/scenario/ 同规范）
     #     允许包含 adapter/infra/service/link 与 dm/mod.h 等核心头及自身同名私有头；
@@ -1305,16 +1440,16 @@ def check_layers(root=ROOT):
             if not _cmddm_include_ok(delim, target, resolved):
                 bad.append(f"{rpath}:{no}: [cmddm] forbidden include '{target}' -> {raw}")
 
-    # 5) src/service/: 允许直调 dm/service, dm/infra, dm/adapter；禁止包含 scenario/ 与 dm/{link,link_tls,mod}.h
+    # 5) src/service/: 允许直调 dm/service, dm/infra, dm/adapter；禁止包含 scenario/ 与 dm/{link,link_ipc,link_tls,mod}.h
     app_svc_target_forbid = re.compile(
         r"(?:^|/)scenario/"
-        r"|(?:^|/)dm/(?:link|link_tls|mod)\.h$"
+        r"|(?:^|/)dm/(?:link|link_ipc|link_tls|mod)\.h$"
         r"|(?:^|/)link/"
     )
     app_svc_resolved_forbid = re.compile(
         r"^src/scenario/"
         r"|^public/core/dm/src/(?:link|scenario)/"
-        r"|^public/core/dm/include/dm/(?:link|link_tls|mod)\.h$"
+        r"|^public/core/dm/include/dm/(?:link|link_ipc|link_tls|mod)\.h$"
     )
     for path in our_files(os.path.join(app_src, "service"), skip_gen=True, root=root):
         rpath = rel(path, root=root)
@@ -1367,6 +1502,124 @@ def check_layers(root=ROOT):
                             f"{rpath}:{no}: [src/scenario] peer scenario include '{target}' "
                             f"(only own '{own_hdr}' allowed) -> {raw}"
                         )
+
+    # 7) public/ext/ 三向架构隔离卡口：
+    #    7a) core ↛ ext：public/core/dm/** 严禁包含任何 public/ext/、扩展公共头或扩展第三方头；
+    #    7b) plug ↛ ext：已由上方 public/plug/* 严格白名单强制拦截；
+    #    7c) ext 单向隔离：仅允许 C 标准库、核心公共头（dm.h / dm/*.h）、本模块自有头、
+    #        本模块专属第三方头（仅 src/）；OS 平台头仅放行 ext/{crypto,proc_ext}/src/plat/；
+    #        严禁包含 public/core/dm/src/*（含 link_internal.h）、public/plug/、src/、跨扩展私有/三方头。
+    ext_pub_hdr_names = frozenset((
+        "dm/link_http.h", "dm/http.h",
+        "dm/db.h", "dm/sqlite.h",
+        "dm/json.h",
+        "dm/crypto.h",
+        "dm/proc_ext.h", "dm/pty.h",
+    ))
+    ext_3p_hdr_re = re.compile(
+        r"(?:^|/)(?:llhttp|sqlite3|sqlite3ext|yyjson|monocypher|monocypher-ed25519)\.h$",
+        re.I,
+    )
+    core_forbid_ext_t = re.compile(
+        r"(?:^|/)(?:public/ext|ext)/"
+        r"|(?:^|/)dm_ext[^/]*\.h$"
+        r"|(?:^|/)dm/(?:link_http|http|db|sqlite|json|crypto|proc_ext|pty)\.h$"
+        r"|(?:^|/)(?:llhttp|sqlite3|sqlite3ext|yyjson|monocypher|monocypher-ed25519)\.h$",
+        re.I,
+    )
+    core_forbid_ext_r = re.compile(r"^public/ext/")
+    for path in our_files(os.path.join(root, "public", "core", "dm"), skip_gen=True, root=root):
+        rpath = rel(path, root=root)
+        for no, _d, target, resolved, raw in _iter_includes(path, rpath):
+            if _match_layer_forbid(core_forbid_ext_t, core_forbid_ext_r, target, resolved):
+                bad.append(f"{rpath}:{no}: [core->ext] core must not include ext/3p '{target}' -> {raw}")
+
+    ext_mod_3p = {
+        "proto_http": (frozenset(("llhttp.h",)), ()),
+        "db_sqlite": (frozenset(("sqlite3.h",)), ()),
+        "json": (frozenset(("yyjson.h",)), ()),
+        "crypto": (frozenset(("monocypher.h", "monocypher-ed25519.h")), ("mbedtls/", "psa/")),
+        "proc_ext": (frozenset(), ()),
+    }
+    ext_mod_pub = {
+        "proto_http": frozenset(("dm/link_http.h", "dm/http.h")),
+        "db_sqlite": frozenset(("dm/db.h", "dm/sqlite.h")),
+        "json": frozenset(("dm/json.h",)),
+        "crypto": frozenset(("dm/crypto.h",)),
+        "proc_ext": frozenset(("dm/proc_ext.h", "dm/pty.h")),
+    }
+    ext_os_plat_prefixes = (
+        "public/ext/crypto/src/plat/",
+        "public/ext/proc_ext/src/plat/",
+    )
+    ext_forbid_core_priv_t = re.compile(
+        r"(?:^|/)link_internal\.h$"
+        r"|(?:^|/)core/dm/src/"
+        r"|(?:^|/)(?:plug|dm_plug|cmddm)/"
+        r"|(?:^|/)(?:plug|plug_client|cmddm|cmddm_internal)\.h$"
+        r"|^(?:\.\./)*src/"
+    )
+    ext_forbid_core_priv_r = re.compile(
+        r"^public/core/dm/src/"
+        r"|^public/plug/"
+        r"|^src/"
+    )
+
+    ext_dir = os.path.join(root, "public", "ext")
+    for path in our_files(ext_dir, skip_gen=True, root=root):
+        rpath = rel(path, root=root)
+        parts = rpath.split("/")
+        if len(parts) < 4:
+            continue
+        mod = parts[2]
+        in_inc = parts[3] == "include"
+        in_plat = rpath.startswith(ext_os_plat_prefixes)
+        mod_prefix = f"public/ext/{mod}/"
+        own_3p_exact, own_3p_pfx = ext_mod_3p.get(mod, (frozenset(), ()))
+        own_pub = ext_mod_pub.get(mod, frozenset())
+
+        for no, delim, target, resolved, raw in _iter_includes(path, rpath):
+            # 1) 严禁核心私有头（含 link_internal.h）、plug、src
+            if _match_layer_forbid(ext_forbid_core_priv_t, ext_forbid_core_priv_r, target, resolved):
+                bad.append(f"{rpath}:{no}: [ext/{mod}] forbidden core-internal/plug/src include '{target}' -> {raw}")
+                continue
+            # 2) 严禁跨模块引用 public/ext/<other>/*
+            if resolved is not None and resolved.startswith("public/ext/"):
+                if not resolved.startswith(mod_prefix):
+                    bad.append(f"{rpath}:{no}: [ext/{mod}] forbidden cross-ext include '{target}' -> {raw}")
+                    continue
+                if in_inc and resolved.startswith(f"public/ext/{mod}/src/"):
+                    bad.append(f"{rpath}:{no}: [ext/{mod}/include] must not include private src header '{target}' -> {raw}")
+                    continue
+                continue
+            # 3) 公共头 include/ 严禁任何第三方头与 OS 平台头
+            if in_inc:
+                if target in C_STD_HEADERS or target == "dm.h":
+                    continue
+                if target.startswith("dm/"):
+                    if target in ext_pub_hdr_names and target not in own_pub:
+                        bad.append(f"{rpath}:{no}: [ext/{mod}/include] forbidden cross-ext header '{target}' -> {raw}")
+                    continue
+                bad.append(f"{rpath}:{no}: [ext/{mod}/include] forbidden non-public/3p/OS header '{target}' -> {raw}")
+                continue
+            # 4) 实现目录 src/ 放行白名单检查
+            if target in C_STD_HEADERS or target == "dm.h":
+                continue
+            if target.startswith("dm/"):
+                if target in ext_pub_hdr_names and target not in own_pub:
+                    bad.append(f"{rpath}:{no}: [ext/{mod}] forbidden cross-ext header '{target}' -> {raw}")
+                continue
+            # 本模块专属第三方头放行
+            if target in own_3p_exact or (own_3p_pfx and target.startswith(own_3p_pfx)):
+                continue
+            # 拦截其他扩展的第三方头
+            if ext_3p_hdr_re.search(target) or target.startswith(("mbedtls/", "psa/")):
+                bad.append(f"{rpath}:{no}: [ext/{mod}] forbidden foreign 3rd-party header '{target}' -> {raw}")
+                continue
+            # OS 平台原生头仅放行 ext/{crypto,proc_ext}/src/plat/
+            if in_plat and delim == "<":
+                continue
+            bad.append(f"{rpath}:{no}: [ext/{mod}] forbidden OS/unknown header outside plat/ '{target}' -> {raw}")
 
     return bad
 
@@ -1453,6 +1706,11 @@ def run_layer_self_test():
             "[dm/service]",
         )
         _expect_fail(
+            "03b_dm_service_includes_link_ipc",
+            {"public/core/dm/src/service/bad_ipc.c": "#include <dm/link_ipc.h>\n"},
+            "[dm/service]",
+        )
+        _expect_fail(
             "04a_link_includes_plug",
             {"public/core/dm/src/link/bad.c": "#include <plug.h>\n"},
             "[link]",
@@ -1490,6 +1748,11 @@ def run_layer_self_test():
         _expect_fail(
             "06b_app_service_includes_link",
             {"src/service/bad_svc2.c": "#include <dm/link.h>\n"},
+            "[src/service]",
+        )
+        _expect_fail(
+            "06c_app_service_includes_link_ipc",
+            {"src/service/bad_svc_ipc.c": "#include <dm/link_ipc.h>\n"},
             "[src/service]",
         )
         _expect_fail(
@@ -1655,6 +1918,7 @@ def run_layer_self_test():
                 "public/core/dm/src/service/gather.c": "#include <dm.h>\n#include <dm/gather.h>\n#include <dm/mem.h>\n#include <dm/log.h>\n",
                 "public/core/dm/src/link/link.c": '#include "link_internal.h"\n#include <dm.h>\n#include <dm/link.h>\n#include <dm/hash.h>\n#include <dm/log.h>\n',
                 "public/core/dm/src/link/proto/tcp.c": '#include "../link_internal.h"\n#include "stream.h"\n#include <dm.h>\n#include <dm/link.h>\n',
+                "public/core/dm/src/link/proto/ipc.c": '#include "../link_internal.h"\n#include "stream.h"\n#include <dm.h>\n#include <dm/link.h>\n#include <dm/link_ipc.h>\n',
                 "public/core/dm/src/link/proto/tls.c": '#include "../link_internal.h"\n#include "stream.h"\n#include <dm.h>\n#include <dm/link.h>\n#include <dm/link_tls.h>\n',
                 "public/core/dm/src/scenario/sys_scene.c": '#include "sys_scene.h"\n#include <dm.h>\n#include <dm/link.h>\n#include <dm/mod.h>\n#include <dm/gather.h>\n',
                 "public/core/dm/include/dm/link.h": "/* dm_link_dispatch removed */\nint dm_link_proc(void *p);\n",
@@ -1665,7 +1929,7 @@ def run_layer_self_test():
                 "public/plug/cmddm/src/cmd.c": '#include "cmd.h"\n#include <dm/sys_proto.h>\n#include <dm/tlv.h>\n#include <stdio.h>\n',
                 "public/plug/cmddm/src/cmddm_main.c": '#include "cmd.h"\n#include <signal.h>\n#include <stdio.h>\n',
                 "src/service/auth_svc.c": '#include "auth_svc.h"\n#include <dm.h>\n#include <dm/mem.h>\n#include <dm/log.h>\n',
-                "src/scenario/login.c": '#include "login.h"\n#include "../service/auth_svc.h"\n#include "service/auth_svc.h"\n#include <dm/link.h>\n#include <dm/mod.h>\n#include <dm/mem.h>\n#include <dm/log.h>\n',
+                "src/scenario/login.c": '#include "login.h"\n#include "../service/auth_svc.h"\n#include "service/auth_svc.h"\n#include <dm/link.h>\n#include <dm/link_ipc.h>\n#include <dm/mod.h>\n#include <dm/mem.h>\n#include <dm/log.h>\n',
                 "src/scenario/a/foo.c": '#include "foo.h"\n#include "../../service/auth_svc.h"\n#include <dm/link.h>\n',
             },
         )
@@ -1703,8 +1967,23 @@ def run_layer_self_test():
             "[link/proto]",
         )
         _expect_fail(
+            "09h_link_core_includes_link_ipc_h",
+            {"public/core/dm/src/link/link.c": "#include <dm/link_ipc.h>\n"},
+            "[link/proto]",
+        )
+        _expect_fail(
+            "09i_non_ipc_proto_forbids_link_ipc_h",
+            {"public/core/dm/src/link/proto/tcp.c": "#include <dm/link_ipc.h>\n"},
+            "[link/proto]",
+        )
+        _expect_fail(
             "10d_dm_inc_link_h_forbids_link_tls_h",
             {"public/core/dm/include/dm/link.h": "#include <dm/link_tls.h>\n"},
+            "[dm/include]",
+        )
+        _expect_fail(
+            "10g_dm_inc_link_h_forbids_link_ipc_h",
+            {"public/core/dm/include/dm/link.h": "#include <dm/link_ipc.h>\n"},
             "[dm/include]",
         )
         _expect_fail(
@@ -1980,6 +2259,11 @@ def run_layer_self_test():
             {"public/core/dm/include/dm/rbtree.h": "#include <dm/link.h>\n"},
             "[dm/include]",
         )
+        _expect_fail(
+            "18j_dm_inc_link_ipc_h_forbids_mod_h",
+            {"public/core/dm/include/dm/link_ipc.h": "#include <dm/mod.h>\n"},
+            "[dm/include]",
+        )
 
         # P1-GATE-06: T-RULE-06 禁止 dm/src/{service,link,scenario}/mod.c 裸调 uv_*，且禁止公共头出现 <stdatomic.h>/_Atomic
         _expect_rule06_fail(
@@ -2019,6 +2303,125 @@ def run_layer_self_test():
             {"public/core/dm/src/infra/mem.c": "void f(void) { (void)uv_now(0); }\n"},
             "forbidden uv_*/UV_* symbol",
         )
+
+        # CLI --root 参数化自测（模拟下游消费仓仅含 src/，无 public/core/dm/）
+        root_bad_dir = os.path.join(tmp, "20a_cli_root_consumer_service_ipc_catch")
+        _write(root_bad_dir, "src/service/bad_svc.c", "#include <dm/link_ipc.h>\n")
+        if main(["--root", root_bad_dir, "--layer"]) != 0:
+            passed += 1
+            print("PASS  [catch] 20a_cli_root_consumer_service_ipc_catch -> --root --layer caught violation")
+        else:
+            failed += 1
+            print("FAIL  [miss]  20a_cli_root_consumer_service_ipc_catch (--root --layer returned 0)")
+
+        root_ok_dir = os.path.join(tmp, "20b_cli_root_consumer_valid_pass")
+        _write(
+            root_ok_dir,
+            "src/service/ok_svc.h",
+            "/**\n ******************************************************************************\n"
+            " * @file    ok_svc.h\n * @brief   consumer service test header.\n"
+            " ******************************************************************************\n */\n"
+            "#ifndef OK_SVC_H\n#define OK_SVC_H\nint ok_svc_ping(void);\n#endif\n",
+        )
+        _write(
+            root_ok_dir,
+            "src/service/ok_svc.c",
+            "/**\n ******************************************************************************\n"
+            " * @file    ok_svc.c\n * @brief   consumer service test source.\n"
+            " ******************************************************************************\n */\n"
+            '#include "ok_svc.h"\n#include <dm/type.h>\nint ok_svc_ping(void)\n{\n  return 0;\n}\n',
+        )
+        if main(["--root", root_ok_dir, "--layer"]) == 0:
+            passed += 1
+            print("PASS  [allow] 20b_cli_root_consumer_valid_pass -> --root --layer 0 violations")
+        else:
+            failed += 1
+            print("FAIL  [fp]    20b_cli_root_consumer_valid_pass (--root --layer returned non-zero)")
+
+        # Stage 3 (v3.5.0) public/ext/ 三向架构隔离与 T-RULE-06 扩展白名单对抗自测（10 条）
+        _expect_fail(
+            "20a_core_link_includes_ext_http_h",
+            {"public/core/dm/src/link/link.c": "#include <dm/link_http.h>\n"},
+            "[core->ext]",
+        )
+        _expect_fail(
+            "20b_core_dm_h_includes_sqlite3",
+            {"public/core/dm/include/dm.h": "#include <sqlite3.h>\n"},
+            "[core->ext]",
+        )
+        _expect_fail(
+            "20c_plug_includes_ext_crypto_h",
+            {"public/plug/dm_plug/src/plug.c": "#include <dm/crypto.h>\n"},
+            "[dm_plug]",
+        )
+        _expect_fail(
+            "20d_ext_http_includes_link_internal_h",
+            {"public/ext/proto_http/src/http.c": '#include "../../../core/dm/src/link/link_internal.h"\n'},
+            "[ext/proto_http]",
+        )
+        _expect_fail(
+            "20e_ext_ws_includes_link_internal_h",
+            {"public/ext/proto_http/src/ws.c": '#include "../link_internal.h"\n'},
+            "[ext/proto_http]",
+        )
+        _expect_fail(
+            "20f_ext_http_includes_sqlite3_h",
+            {"public/ext/proto_http/src/http.c": "#include <sqlite3.h>\n"},
+            "[ext/proto_http]",
+        )
+        _expect_rule06_fail(
+            "20g_ext_pub_hdr_leaks_yyjson_or_mbedtls",
+            {
+                "public/ext/json/include/dm/json.h": "#include <yyjson.h>\n",
+                "public/ext/crypto/include/dm/crypto.h": "#include <mbedtls/gcm.h>\n",
+            },
+            "forbidden",
+        )
+        _expect_pass(
+            "21a_ext_valid_core_pub_and_own_3p",
+            {
+                "public/ext/proto_http/src/http.c": '#include "proto_http_internal.h"\n#include <dm/link.h>\n#include <llhttp.h>\n',
+                "public/ext/db_sqlite/src/db.c": '#include "db_internal.h"\n#include <dm/mem.h>\n#include <sqlite3.h>\n',
+                "public/ext/json/src/dm_json.c": "#include <dm/json.h>\n#include <yyjson.h>\n",
+                "public/ext/crypto/src/crypto.c": "#include <dm/crypto.h>\n#include <monocypher.h>\n#include <mbedtls/gcm.h>\n",
+                "public/ext/crypto/src/plat/posix/rand_plat.c": "#include <dm/crypto.h>\n#include <sys/random.h>\n",
+                "public/ext/proc_ext/src/plat/posix/proc_plat.c": '#include "../../proc_ext_internal.h"\n#include <unistd.h>\n',
+            },
+        )
+        _expect_rule06_pass(
+            "21b_rule06_ext_crypto_mbedcrypto_whitelist_allow",
+            {
+                "public/ext/crypto/src/crypto.c": "#include <mbedtls/gcm.h>\n#include <mbedtls/hkdf.h>\n",
+            },
+        )
+        _expect_rule06_fail(
+            "21c_rule06_ext_json_mbedtls_reject",
+            {
+                "public/ext/json/src/dm_json.c": "#include <mbedtls/gcm.h>\n",
+            },
+            "forbidden mbedtls/psa header",
+        )
+
+        # T-RULE-02: public/ext/*/src/ 非 plat/ 禁 OS 宏；*/src/plat/ 放行
+        case_dir = os.path.join(tmp, "22a_rule02_ext_non_plat_os_macro_reject")
+        _write(case_dir, "public/ext/foo/src/bad.c", "#ifdef _WIN32\nint x = 1;\n#endif\n")
+        bad_r02 = check_os_macros(root=case_dir)
+        if any("public/ext/foo/src/bad.c" in msg for msg in bad_r02):
+            passed += 1
+            print(f"PASS  [catch] 22a_rule02_ext_non_plat_os_macro_reject -> {bad_r02[0]}")
+        else:
+            failed += 1
+            print(f"FAIL  [miss]  22a_rule02_ext_non_plat_os_macro_reject (got {bad_r02})")
+
+        case_dir = os.path.join(tmp, "22b_rule02_ext_plat_os_macro_allow")
+        _write(case_dir, "public/ext/foo/src/plat/win/ok.c", "#ifdef _WIN32\nint x = 1;\n#endif\n")
+        bad_r02_ok = check_os_macros(root=case_dir)
+        if not bad_r02_ok:
+            passed += 1
+            print("PASS  [allow] 22b_rule02_ext_plat_os_macro_allow -> 0 violations")
+        else:
+            failed += 1
+            print(f"FAIL  [fp]    22b_rule02_ext_plat_os_macro_allow -> unexpected: {bad_r02_ok}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -2026,12 +2429,13 @@ def run_layer_self_test():
     return 1 if failed else 0
 
 
-def check_cpp20_headers():
+def check_cpp20_headers(root=None):
     """
     T-BLD-10: C++20 公共头文件卫生检查。
     用 clang++ / g++ -std=c++20 -Wall -Wextra -Werror -fsyntax-only 编译包含全部公共头 + STL +
     局部 in/out/io 变量 + DM_VERSION_HEX 预处理条件 + DM_LOG_INFO 实调的探测单元，确保零宏污染、零告警、零报错。
     """
+    root = ROOT if root is None else root
     cxx_env = os.environ.get("CXX", "").strip()
     if cxx_env:
         cxx = shutil.which(cxx_env) or (cxx_env if os.path.isfile(cxx_env) else None)
@@ -2042,8 +2446,12 @@ def check_cpp20_headers():
         if not cxx:
             return ["T-BLD-10: no C++20 compiler found (set CXX or install clang++/g++)"]
 
-    dm_inc = os.path.join(DM_CORE, "include")
-    uv_inc = os.path.join(ROOT, "public", "core", "libuv", "include")
+    dm_root = root if os.path.isdir(os.path.join(root, "public", "core", "dm", "include")) else SCRIPT_ROOT
+    dm_inc = os.path.join(dm_root, "public", "core", "dm", "include")
+    uv_inc = os.path.join(dm_root, "public", "core", "libuv", "include")
+    plug_dir = os.path.join(root, "public", "plug")
+    if not os.path.isdir(plug_dir) and dm_root != root:
+        plug_dir = os.path.join(dm_root, "public", "plug")
 
     include_dirs = [dm_inc, uv_inc]
     includes = ["#include <dm.h>"]
@@ -2054,13 +2462,31 @@ def check_cpp20_headers():
                 includes.append(f"#include <dm/{name}>")
 
     # 自动发现 public/plug/*/include/*.h，无需硬编码插件名
-    if os.path.isdir(PLUG):
-        for mod in sorted(os.listdir(PLUG)):
-            inc_dir = os.path.join(PLUG, mod, "include")
+    if os.path.isdir(plug_dir):
+        for mod in sorted(os.listdir(plug_dir)):
+            inc_dir = os.path.join(plug_dir, mod, "include")
             if not os.path.isdir(inc_dir):
                 continue
             include_dirs.append(inc_dir)
             for name in sorted(os.listdir(inc_dir)):
+                if name.endswith(".h"):
+                    includes.append(f"#include <{name}>")
+
+    # 自动发现 public/ext/*/include/dm/*.h（排除 third_party），逐头验 C++20 自包含卫生
+    for inc_dir in _ext_pub_inc_dirs(root):
+        include_dirs.append(inc_dir)
+        ext_dm_sub = os.path.join(inc_dir, "dm")
+        if os.path.isdir(ext_dm_sub):
+            for name in sorted(os.listdir(ext_dm_sub)):
+                if name.endswith(".h"):
+                    includes.append(f"#include <dm/{name}>")
+
+    # 下游消费仓（--root）额外覆盖 src/proto/*.h 公共协议头自包含与 C++20 卫生检查
+    if dm_root != root:
+        proto_dir = os.path.join(root, "src", "proto")
+        if os.path.isdir(proto_dir):
+            include_dirs.append(proto_dir)
+            for name in sorted(os.listdir(proto_dir)):
                 if name.endswith(".h"):
                     includes.append(f"#include <{name}>")
 
@@ -2128,7 +2554,7 @@ _TYPEDEF_FWD_HEAD_RE = re.compile(r"^(?:struct|enum|union)\s+[A-Za-z_]\w*\s+")
 _TYPEDEF_ATTR_RE = re.compile(r"__attribute__\s*\(\(.*?\)\)|__declspec\s*\([^)]*\)", re.S)
 
 
-def check_typedef_suffixes():
+def check_typedef_suffixes(root=None):
     """
     T-RULE-12: 数据结构与类型后缀命名检查（dm / plug / src，排除自动生成 adapter）：
       - 完整结构体定义 typedef struct ... { ... } Name; -> _st
@@ -2137,9 +2563,15 @@ def check_typedef_suffixes():
       - 联合体 typedef union ... Name;                  -> _ut
       - 函数指针 typedef ... (*Name)(...);              -> _cb / _fn / _func
     """
+    root = ROOT if root is None else root
     bad = []
-    for base in (DM_CORE, PLUG, SRC):
-        for path in our_files(base, exts=(".c", ".h"), skip_gen=True):
+    for base in (
+        os.path.join(root, "public", "core", "dm"),
+        os.path.join(root, "public", "ext"),
+        os.path.join(root, "public", "plug"),
+        os.path.join(root, "src"),
+    ):
+        for path in our_files(base, exts=(".c", ".h"), skip_gen=True, root=root):
             with open(path, encoding="utf-8", errors="replace") as f:
                 raw = f.read()
             clean = _strip_preprocessor(strip_comments(raw, blank_strings=True))
@@ -2177,7 +2609,7 @@ def check_typedef_suffixes():
                         name = m_fp.group(1)
                         if not name.endswith(("_cb", "_fn", "_func")):
                             bad.append(
-                                f"{rel(path)}:{line_no}: function pointer typedef '{name}' "
+                                f"{rel(path, root=root)}:{line_no}: function pointer typedef '{name}' "
                                 f"must end with _cb / _fn / _func"
                             )
                         continue
@@ -2207,23 +2639,23 @@ def check_typedef_suffixes():
                         if has_body:
                             if not name.endswith("_st"):
                                 bad.append(
-                                    f"{rel(path)}:{line_no}: struct typedef '{name}' must end with _st"
+                                    f"{rel(path, root=root)}:{line_no}: struct typedef '{name}' must end with _st"
                                 )
                         else:
                             if not name.endswith(("_t", "_h", "_st")):
                                 bad.append(
-                                    f"{rel(path)}:{line_no}: opaque struct typedef '{name}' "
+                                    f"{rel(path, root=root)}:{line_no}: opaque struct typedef '{name}' "
                                     f"must end with _t / _h / _st"
                                 )
                     elif kind == "enum":
                         if not name.endswith("_et"):
                             bad.append(
-                                f"{rel(path)}:{line_no}: enum typedef '{name}' must end with _et"
+                                f"{rel(path, root=root)}:{line_no}: enum typedef '{name}' must end with _et"
                             )
                     elif kind == "union":
                         if not name.endswith("_ut"):
                             bad.append(
-                                f"{rel(path)}:{line_no}: union typedef '{name}' must end with _ut"
+                                f"{rel(path, root=root)}:{line_no}: union typedef '{name}' must end with _ut"
                             )
     return bad
 
@@ -2235,6 +2667,7 @@ def check_no_test_in_prod(root=ROOT):
     bad = []
     prod_dirs = [
         os.path.join(root, "public", "core", "dm"),
+        os.path.join(root, "public", "ext"),
         os.path.join(root, "public", "plug"),
         os.path.join(root, "src"),
     ]
@@ -2261,12 +2694,46 @@ def check_no_test_in_prod(root=ROOT):
     return bad
 
 
+def _parse_cli_args(args):
+    """解析 --root <path> / --root=<path> / --layer / --self-test 参数。"""
+    target_root = ROOT
+    want_layer = False
+    want_self_test = False
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--self-test":
+            want_self_test = True
+        elif arg == "--layer":
+            want_layer = True
+        elif arg == "--root":
+            if i + 1 >= len(args):
+                return None, False, False, "error: --root requires a directory path"
+            i += 1
+            target_root = os.path.abspath(args[i])
+        elif arg.startswith("--root="):
+            val = arg.split("=", 1)[1]
+            if not val:
+                return None, False, False, "error: --root requires a directory path"
+            target_root = os.path.abspath(val)
+        else:
+            return None, False, False, f"error: unknown argument '{arg}'"
+        i += 1
+    if not os.path.isdir(target_root):
+        return None, False, False, f"error: --root directory not found: {target_root}"
+    return target_root, want_layer, want_self_test, None
+
+
 def main(argv=None):
     args = sys.argv[1:] if argv is None else argv
-    if "--self-test" in args:
+    target_root, want_layer, want_self_test, err = _parse_cli_args(args)
+    if err is not None:
+        print(err, file=sys.stderr)
+        return 2
+    if want_self_test:
         return run_layer_self_test()
-    if "--layer" in args:
-        bad = check_layers()
+    if want_layer:
+        bad = check_layers(root=target_root)
         name = "T-LAYER-01 5-layer dependency matrix (adapter/infra/service/link/dm_plug/src)"
         print(f"{'PASS' if not bad else 'FAIL'}  {name}" + ("" if not bad else f"  ({len(bad)})"))
         for line in bad[:30]:
@@ -2274,28 +2741,28 @@ def main(argv=None):
         return 1 if bad else 0
 
     checks = [
-        ("T-BLD-03   no upper-business words in dm core", check_words),
-        ("T-BLD-05   clang-format has no diff (all own handwritten files)", check_format),
-        ("T-BLD-06   static functions prefixed dm__ / dm__plug_ / dm__cmddm_ (incl. multiline)", check_static_prefix),
-        ("T-BLD-07   dm core includes no plug / src headers", check_includes),
-        ("T-BLD-08   all own .c/.h files use LF line endings", check_lf_eol),
-        ("T-BLD-09   all own handwritten .c/.h files have standard top Doxygen banner", check_file_banners),
-        ("T-BLD-10   C++20 public header hygiene (combined + per-header standalone -Werror)", check_cpp20_headers),
-        ("T-BLD-11   no test files/includes/macros in production code (public/ and src/)", check_no_test_in_prod),
-        ("T-LOG-16   no raw printing in dm core / src", check_prints),
-        ("T-RULE-01  .c file <= 2200 lines in dm / plug / src", check_file_lines),
-        ("T-RULE-02  OS macros restricted to src/plat/", check_os_macros),
-        ("T-RULE-03  no banned C string funcs, '| 0x20', or bare '+= snprintf'", check_unsafe_c),
-        ("T-RULE-04  no raw malloc/free in src/ and dm/ (only mem.c / adapter.c whitelisted)", check_raw_malloc),
-        ("T-RULE-05  function body <= 150 lines in dm / plug / src (.c and handwritten .h)", check_func_lines),
-        ("T-RULE-06  no uv_*/mbedtls_* leak (incl. dm/src) and no OS/<stdatomic.h>/_Atomic in public headers", check_no_uv_leak),
-        ("T-RULE-07  globals prefixed g_ (incl. static) and function-local static prefixed s_", check_global_prefix),
-        ("T-RULE-08  public header params annotated with dm_in/dm_out/dm_io", check_param_direction),
-        ("T-RULE-09  control-flow nesting depth <= 4 in dm / plug / src (.c/.h, incl. DM_*_FOREACH)", check_nesting_depth),
-        ("T-RULE-10  mandatory {} braces on if/for/while/else/DM_*_FOREACH in dm / plug / src (.c/.h)", check_control_braces),
-        ("T-RULE-11  header function declarations <= 5 params", check_max_params),
-        ("T-RULE-12  typedef naming suffixes (_st / _t|_h|_st / _et / _ut / _cb|_fn|_func)", check_typedef_suffixes),
-        ("T-LAYER-01 5-layer dependency matrix (adapter/infra/service/link+proto/dm_scenario/dm_plug/src)", check_layers),
+        ("T-BLD-03   no upper-business words in dm core", lambda: check_words(root=target_root)),
+        ("T-BLD-05   clang-format has no diff (all own handwritten files)", lambda: check_format(root=target_root)),
+        ("T-BLD-06   static functions prefixed dm__ / dm__plug_ / dm__cmddm_ (incl. multiline)", lambda: check_static_prefix(root=target_root)),
+        ("T-BLD-07   dm core includes no plug / src headers", lambda: check_includes(root=target_root)),
+        ("T-BLD-08   all own .c/.h files use LF line endings", lambda: check_lf_eol(root=target_root)),
+        ("T-BLD-09   all own handwritten .c/.h files have standard top Doxygen banner", lambda: check_file_banners(root=target_root)),
+        ("T-BLD-10   C++20 public header hygiene (combined + per-header standalone -Werror)", lambda: check_cpp20_headers(root=target_root)),
+        ("T-BLD-11   no test files/includes/macros in production code (public/ and src/)", lambda: check_no_test_in_prod(root=target_root)),
+        ("T-LOG-16   no raw printing in dm core / src", lambda: check_prints(root=target_root)),
+        ("T-RULE-01  .c file <= 2200 lines in dm / plug / src", lambda: check_file_lines(root=target_root)),
+        ("T-RULE-02  OS macros restricted to src/plat/ and ext/*/src/plat/", lambda: check_os_macros(root=target_root)),
+        ("T-RULE-03  no banned C string funcs, '| 0x20', or bare '+= snprintf'", lambda: check_unsafe_c(root=target_root)),
+        ("T-RULE-04  no raw malloc/free in src/ and dm/ (only mem.c / adapter.c whitelisted)", lambda: check_raw_malloc(root=target_root)),
+        ("T-RULE-05  function body <= 150 lines in dm / plug / src (.c and handwritten .h)", lambda: check_func_lines(root=target_root)),
+        ("T-RULE-06  no uv_*/mbedtls_* leak (incl. dm/src) and no OS/<stdatomic.h>/_Atomic in public headers", lambda: check_no_uv_leak(root=target_root)),
+        ("T-RULE-07  globals prefixed g_ (incl. static) and function-local static prefixed s_", lambda: check_global_prefix(root=target_root)),
+        ("T-RULE-08  public header params annotated with dm_in/dm_out/dm_io", lambda: check_param_direction(root=target_root)),
+        ("T-RULE-09  control-flow nesting depth <= 4 in dm / plug / src (.c/.h, incl. DM_*_FOREACH)", lambda: check_nesting_depth(root=target_root)),
+        ("T-RULE-10  mandatory {} braces on if/for/while/else/DM_*_FOREACH in dm / plug / src (.c/.h)", lambda: check_control_braces(root=target_root)),
+        ("T-RULE-11  header function declarations <= 5 params", lambda: check_max_params(root=target_root)),
+        ("T-RULE-12  typedef naming suffixes (_st / _t|_h|_st / _et / _ut / _cb|_fn|_func)", lambda: check_typedef_suffixes(root=target_root)),
+        ("T-LAYER-01 5-layer dependency matrix (adapter/infra/service/link+proto/dm_scenario/dm_plug/src)", lambda: check_layers(root=target_root)),
     ]
     failed = 0
     for name, fn in checks:

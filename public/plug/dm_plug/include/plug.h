@@ -104,6 +104,7 @@ typedef struct dm_plug_req_opt
   uint32 u32TimeoutMs;      /* 可选超时毫秒提示（纯协议层不建 timer，供宿主参考） */
   dm_plug_resp_cb pfOnResp; /* 必填：响应或断连回调 */
   void *pvUserdata;         /* 透传给 pfOnResp 的业务上下文 */
+  uint8 u8Flag;             /* 帧头标志位（默认 0；敏感载荷填 DM_FRAME_F_SENSITIVE） */
 } dm_plug_req_opt_st;
 
 /* ==================== 生命周期与字节喂入 ==================== */

@@ -297,18 +297,18 @@ if (NULL == pstEnt)
 | `T-BLD-11` | `public/`, `src/` production code | Forbids test files, test headers, or test-only macros (`DM_TEST` / `UNIT_TEST`) in production trees |
 | `T-LOG-16` | `dm/`, `src/` | Forbids bare `printf` / `puts` / `fprintf(stdout)` (logs use `DM_LOG_*`; diagnostics/asserts write to `stderr`) |
 | `T-RULE-01` | `dm/`, `plug/`, `src/` | Handwritten `.c` files ≤ 2200 lines |
-| `T-RULE-02` | `src/` | OS platform macros (`_WIN32`/`__APPLE__`/`__linux__`) allowed only in `src/plat/` |
+| `T-RULE-02` | `src/`, `public/ext/*/src/` | OS platform macros (`_WIN32`/`__APPLE__`/`__linux__`) allowed only in `src/plat/` and `public/ext/*/src/plat/` |
 | `T-RULE-03` | `dm/`, `plug/`, `src/` | Forbids unsafe C string functions, `\| 0x20`, and bare `+= snprintf` |
 | `T-RULE-04` | `src/` | Forbids raw `malloc`/`calloc`/`realloc`/`strdup`/`free` (must use `dm_*`) |
 | `T-RULE-05` | `dm/`, `plug/`, `src/` | Function body ≤ 150 lines |
-| `T-RULE-06` | Public headers, `plug/`, `src/` | Forbids `<uv.h>`/`uv_*` leaks (single-file whitelist `plug_client.c`); forbids `<mbedtls/*>`/`mbedtls_*`/`psa_*` leaks repo-wide (whitelisted only for `proto/tls.c` & `plug_client.c`); forbids 13 OS header families in `dm/include/` |
+| `T-RULE-06` | Public headers, `plug/`, `src/` | Forbids `<uv.h>`/`uv_*` leaks (single-file whitelist `plug_client.c`); forbids `<mbedtls/*>`/`mbedtls_*`/`psa_*` leaks repo-wide (whitelisted only for `proto/tls.c`, `plug_client.c`, & `ext/crypto/src/crypto.c`); forbids 13 OS header families in `dm/include/` |
 | `T-RULE-07` | `dm/`, `plug/`, `src/` | Non-`static` global variables must use the `g_` prefix |
 | `T-RULE-08` | All public headers | Every parameter in public function declarations must be annotated with `dm_in` / `dm_out` / `dm_io` |
 | `T-RULE-09` | `dm/`, `plug/`, `src/` | Control-flow nesting depth ≤ 4 levels |
 | `T-RULE-10` | `dm/`, `plug/`, `src/` | Mandatory `{}` braces on all `if` / `for` / `while` / `else` statements |
 | `T-RULE-11` | `dm/include/`, `plug/`, `src/` headers | ≤ 5 parameters per function declaration (pack extras into `const xxx_st *`) |
 | `T-RULE-12` | `dm/`, `plug/`, `src/` | Handwritten `typedef` suffixes: `struct` `_st` (opaque forward `_t`/`_h`/`_st`), `enum` `_et`, `union` `_ut`, function pointers `_cb`/`_fn`/`_func` |
-| `T-LAYER-01` | All 5 layers & public headers | Enforces 5-layer dependency matrix, `link/proto/` orthogonality, zero-`libdm` `public/plug/`, `dm_link_dispatch` non-export, and scenario sibling isolation (58 adversarial self-tests) |
+| `T-LAYER-01` | All 5 layers & public headers | Enforces 5-layer dependency matrix, `link/proto/` orthogonality, zero-`libdm` `public/plug/`, `dm_link_dispatch` non-export, and scenario sibling isolation (107 adversarial self-tests including `public/ext/` 3-way isolation and `T-RULE-02`) |
 
 ### One-Shot Verification Commands (Run Before Every Delivery)
 

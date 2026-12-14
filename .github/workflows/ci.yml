@@ -9,7 +9,7 @@ on:
 
 jobs:
   static-gates:
-    name: Static Gates (Linux)
+    name: Static Gates & Lint (Linux)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -29,13 +29,21 @@ jobs:
       - name: Install toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build g++ clang-format
+          sudo apt-get install -y cmake ninja-build g++ clang-format clang-tidy
 
-      - name: Run check_bld.py adversarial self-tests
+      - name: Run check_bld.py adversarial self-tests (107 cases)
         run: python3 test/bld/check_bld.py --self-test
 
       - name: Run static quality & layer gates (22 gates)
         run: python3 build.py check
+
+      - name: Build & run clang-tidy lint (core + all 5 extensions when present)
+        run: |
+          if [ -f public/ext/CMakeLists.txt ]; then
+            export CMAKE_ARGS="-DDM_EXT_HTTP=ON -DDM_EXT_SQLITE=ON -DDM_EXT_JSON=ON -DDM_EXT_CRYPTO=ON -DDM_EXT_PROC=ON"
+          fi
+          python3 build.py dmcmd debug all
+          python3 build.py lint
 
   build-linux:
     name: Build & Test (Linux)
@@ -51,22 +59,40 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build openssl
 
-      - name: Debug build & full CTest (with cmddm + TLS)
+      - name: Debug build & full CTest (cmddm + TLS + all 5 DM_EXT_* when present)
         run: |
+          if [ -f public/ext/CMakeLists.txt ]; then
+            export CMAKE_ARGS="-DDM_EXT_HTTP=ON -DDM_EXT_SQLITE=ON -DDM_EXT_JSON=ON -DDM_EXT_CRYPTO=ON -DDM_EXT_PROC=ON"
+          fi
           python3 build.py dmcmd debug all
           python3 build.py dmcmd test
 
-      - name: Release build & full CTest
+      - name: Release build & full CTest (cmddm + all 5 DM_EXT_* when present)
         run: |
           python3 build.py clean
+          if [ -f public/ext/CMakeLists.txt ]; then
+            export CMAKE_ARGS="-DDM_EXT_HTTP=ON -DDM_EXT_SQLITE=ON -DDM_EXT_JSON=ON -DDM_EXT_CRYPTO=ON -DDM_EXT_PROC=ON"
+          fi
           python3 build.py dmcmd release all
           python3 build.py dmcmd test
 
-      - name: Build & CTest with DM_ENABLE_TLS=OFF
+      - name: Core trim matrix (DM_ENABLE_TLS=OFF)
         run: |
           python3 build.py clean
           CMAKE_ARGS="-DDM_ENABLE_TLS=OFF" python3 build.py dmcmd debug all
           python3 build.py dmcmd test
+
+      - name: Core trim matrix (minimal core, all 8 DM_ENABLE_*=OFF)
+        run: |
+          python3 build.py clean
+          CMAKE_ARGS="-DDM_ENABLE_PROTO_TCP=OFF -DDM_ENABLE_PROTO_UDP=OFF -DDM_ENABLE_PROTO_IPC=OFF -DDM_ENABLE_TLS=OFF -DDM_ENABLE_MOD=OFF -DDM_ENABLE_SYS_SCENE=OFF -DDM_ENABLE_GATHER=OFF -DDM_ENABLE_FS_TOOLS=OFF" python3 build.py debug all
+          python3 build.py test
+
+      - name: Core trim matrix (IPC + SYS_SCENE without TCP/MOD)
+        run: |
+          python3 build.py clean
+          CMAKE_ARGS="-DDM_ENABLE_PROTO_TCP=OFF -DDM_ENABLE_PROTO_UDP=OFF -DDM_ENABLE_TLS=OFF -DDM_ENABLE_MOD=OFF" python3 build.py debug all
+          python3 build.py test
 
   build-macos:
     name: Build & Test (macOS)
@@ -80,14 +106,20 @@ jobs:
       - name: Install ninja
         run: brew install ninja
 
-      - name: Debug build & full CTest (with cmddm + TLS)
+      - name: Debug build & full CTest (cmddm + TLS + all 5 DM_EXT_* when present)
         run: |
+          if [ -f public/ext/CMakeLists.txt ]; then
+            export CMAKE_ARGS="-DDM_EXT_HTTP=ON -DDM_EXT_SQLITE=ON -DDM_EXT_JSON=ON -DDM_EXT_CRYPTO=ON -DDM_EXT_PROC=ON"
+          fi
           python3 build.py dmcmd debug all
           python3 build.py dmcmd test
 
       - name: Release build & full CTest
         run: |
           python3 build.py clean
+          if [ -f public/ext/CMakeLists.txt ]; then
+            export CMAKE_ARGS="-DDM_EXT_HTTP=ON -DDM_EXT_SQLITE=ON -DDM_EXT_JSON=ON -DDM_EXT_CRYPTO=ON -DDM_EXT_PROC=ON"
+          fi
           python3 build.py dmcmd release all
           python3 build.py dmcmd test
 
@@ -115,13 +147,19 @@ jobs:
             mingw-w64-ucrt-x86_64-openssl
             mingw-w64-ucrt-x86_64-python
 
-      - name: Debug build & CTest (with cmddm + TLS)
+      - name: Debug build & CTest (cmddm + TLS + all 5 DM_EXT_* when present)
         run: |
+          if [ -f public/ext/CMakeLists.txt ]; then
+            export CMAKE_ARGS="-DDM_EXT_HTTP=ON -DDM_EXT_SQLITE=ON -DDM_EXT_JSON=ON -DDM_EXT_CRYPTO=ON -DDM_EXT_PROC=ON"
+          fi
           python3 build.py dmcmd debug all
           python3 build.py dmcmd test
 
       - name: Release build & CTest
         run: |
           python3 build.py clean
+          if [ -f public/ext/CMakeLists.txt ]; then
+            export CMAKE_ARGS="-DDM_EXT_HTTP=ON -DDM_EXT_SQLITE=ON -DDM_EXT_JSON=ON -DDM_EXT_CRYPTO=ON -DDM_EXT_PROC=ON"
+          fi
           python3 build.py dmcmd release all
           python3 build.py dmcmd test

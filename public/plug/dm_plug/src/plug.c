@@ -574,6 +574,10 @@ int dm_plug_request(dm_io dm_plug_t *pstCtx, dm_in const dm_plug_req_opt_st *pst
   {
     return DM_PLUG_ERR_ARG;
   }
+  if (0u != ((uint)pstOpt->u8Flag & (~(uint)DM_FRAME_F_SENSITIVE)))
+  {
+    return DM_PLUG_ERR_ARG;
+  }
   if (!pstCtx->bConnected)
   {
     return DM_PLUG_ERR_NOT_CON;
@@ -593,6 +597,7 @@ int dm_plug_request(dm_io dm_plug_t *pstCtx, dm_in const dm_plug_req_opt_st *pst
   stHead.u8Ver = (uint8)DM_FRAME_VER;
   stHead.u8Hlen = (uint8)DM_FRAME_HLEN_MIN;
   stHead.u8Type = (uint8)DM_FRAME_T_REQ;
+  stHead.u8Flag = pstOpt->u8Flag;
   stHead.u.stReq.u16OpID = pstOpt->u16OpID;
   stHead.u.stReq.u16SubOp = pstOpt->u16SubOp;
   stHead.u.stReq.u32ReqID = pstPending->u32ReqID;

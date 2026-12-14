@@ -834,7 +834,7 @@ static int dm__link_send_out(dm_in dm_conn_id_t u64ConnID, dm_in const dm_link_o
 
 /* ============================ 内部私有接口（link_internal.h） ============================ */
 
-void dm__link_wire_err_inc(void)
+void dm_link_wire_err_inc(void)
 {
   g_stStats.u64WireErrs++;
   return;
@@ -1047,15 +1047,21 @@ int dm_link_init(void)
   g_iLinkInited = 1;
 
   /* 仅注册内置传输协议，不自动绑定端口（默认 37373 监听归属 dm_main，防多实例与测试撞端口） */
+#ifdef DM_ENABLE_PROTO_TCP
   iRc = dm__link_tcp_register();
+#endif
+#ifdef DM_ENABLE_PROTO_UDP
   if (DM_SUCCESS == iRc)
   {
     iRc = dm__link_udp_register();
   }
+#endif
+#ifdef DM_ENABLE_PROTO_IPC
   if (DM_SUCCESS == iRc)
   {
     iRc = dm__link_ipc_register();
   }
+#endif
 #ifdef DM_ENABLE_TLS
   if (DM_SUCCESS == iRc)
   {
@@ -1096,7 +1102,12 @@ void dm_link_fini(void)
     (void)dm_timer_stop(pstTimer);
     dm_close((dm_handle_st *)pstTimer, dm__link_on_pend_timer_close);
   }
+#ifdef DM_ENABLE_PROTO_UDP
   dm__link_udp_fini();
+#endif
+#ifdef DM_ENABLE_PROTO_IPC
+  dm__link_ipc_fini();
+#endif
 #ifdef DM_ENABLE_TLS
   dm__link_tls_fini();
 #endif

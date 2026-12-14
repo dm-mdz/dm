@@ -55,6 +55,7 @@ struct dm__plug_cli_cmd
 {
   dm__plug_cli_cmd_st *pstNext;
   uint8 u8Kind;
+  uint8 u8Flag;
   uint16 u16ID;
   uint16 u16SubID;
   uint32 u32ReqID;
@@ -66,9 +67,20 @@ struct dm__plug_cli_cmd
   dm__plug_cli_waiter_st *pstWait;
 };
 
+typedef struct dm__plug_cli_tx
+{
+  const uint8 *pu8A;
+  size_t uLenA;
+  const uint8 *pu8B;
+  size_t uLenB;
+  uint8 u8Sensitive;
+} dm__plug_cli_tx_st;
+
 typedef struct dm__plug_cli_write
 {
   uv_write_t stReq;
+  size_t uLen;
+  uint8 u8Sensitive;
   uint8 au8Data[];
 } dm__plug_cli_write_st;
 
@@ -76,6 +88,8 @@ typedef struct dm__plug_cli_udp_send
 {
   uv_udp_send_t stReq;
   dm_plug_client_t *pstCli;
+  size_t uLen;
+  uint8 u8Sensitive;
   uint8 au8Data[];
 } dm__plug_cli_udp_send_st;
 
@@ -474,18 +488,39 @@ static void dm__plug_cli_timer_refresh(dm_io dm_plug_client_t *pstCli)
 
 /* ============================ 底层流/UDP/TLS 发送 ============================ */
 
-static void dm__plug_cli_on_write_done(dm_in uv_write_t *pstReq, dm_in int iStatus)
+static void dm__plug_cli_zeroize(dm_io void *pvBuf, dm_in size_t uLen)
 {
-  (void)iStatus;
-  free(pstReq);
+  volatile uint8 *pu8Cur = (volatile uint8 *)pvBuf;
+  size_t uIdx = 0u;
+
+  if ((NULL == pvBuf) || (0u == uLen))
+  {
+    return;
+  }
+  for (uIdx = 0u; uIdx < uLen; uIdx++)
+  {
+    pu8Cur[uIdx] = 0u;
+  }
   return;
 }
 
-static int dm__plug_cli_stream_write(dm_io uv_stream_t *pstStream, dm_in const uint8 *pu8A,
-                                     dm_in size_t uLenA, dm_in const uint8 *pu8B,
-                                     dm_in size_t uLenB)
+static void dm__plug_cli_on_write_done(dm_in uv_write_t *pstReq, dm_in int iStatus)
 {
-  size_t uTotal = uLenA + uLenB;
+  dm__plug_cli_write_st *pstWr = (dm__plug_cli_write_st *)pstReq;
+
+  (void)iStatus;
+  if (0u != pstWr->u8Sensitive)
+  {
+    dm__plug_cli_zeroize(pstWr->au8Data, pstWr->uLen);
+  }
+  free(pstWr);
+  return;
+}
+
+static int dm__plug_cli_stream_write(dm_io uv_stream_t *pstStream,
+                                     dm_in const dm__plug_cli_tx_st *pstTx)
+{
+  size_t uTotal = pstTx->uLenA + pstTx->uLenB;
   dm__plug_cli_write_st *pstWr = NULL;
   uv_buf_t stBuf;
 
@@ -498,19 +533,24 @@ static int dm__plug_cli_stream_write(dm_io uv_stream_t *pstStream, dm_in const u
     uint8 au8Stack[DM__CLI_TX_FAST_MAX];
     int iSent = 0;
     size_t uSkip = 0u;
+    size_t uRem = 0u;
 
-    if (uLenA > 0u)
+    if ((pstTx->uLenA > 0u) && (NULL != pstTx->pu8A))
     {
-      memcpy(au8Stack, pu8A, uLenA);
+      memcpy(au8Stack, pstTx->pu8A, pstTx->uLenA);
     }
-    if (uLenB > 0u)
+    if ((pstTx->uLenB > 0u) && (NULL != pstTx->pu8B))
     {
-      memcpy(au8Stack + uLenA, pu8B, uLenB);
+      memcpy(au8Stack + pstTx->uLenA, pstTx->pu8B, pstTx->uLenB);
     }
     stBuf = uv_buf_init((char *)au8Stack, (unsigned int)uTotal);
     iSent = uv_try_write(pstStream, &stBuf, 1u);
     if (iSent == (int)uTotal)
     {
+      if (0u != pstTx->u8Sensitive)
+      {
+        dm__plug_cli_zeroize(au8Stack, uTotal);
+      }
       return 0;
     }
     if (iSent >= 0)
@@ -519,17 +559,36 @@ static int dm__plug_cli_stream_write(dm_io uv_stream_t *pstStream, dm_in const u
     }
     else if (UV_EAGAIN != iSent)
     {
+      if (0u != pstTx->u8Sensitive)
+      {
+        dm__plug_cli_zeroize(au8Stack, uTotal);
+      }
       return -1;
     }
-    pstWr = (dm__plug_cli_write_st *)malloc(sizeof(dm__plug_cli_write_st) + (uTotal - uSkip));
+    uRem = uTotal - uSkip;
+    pstWr = (dm__plug_cli_write_st *)malloc(sizeof(dm__plug_cli_write_st) + uRem);
     if (NULL == pstWr)
     {
+      if (0u != pstTx->u8Sensitive)
+      {
+        dm__plug_cli_zeroize(au8Stack, uTotal);
+      }
       return -1;
     }
-    memcpy(pstWr->au8Data, au8Stack + uSkip, uTotal - uSkip);
-    stBuf = uv_buf_init((char *)pstWr->au8Data, (unsigned int)(uTotal - uSkip));
+    pstWr->uLen = uRem;
+    pstWr->u8Sensitive = pstTx->u8Sensitive;
+    memcpy(pstWr->au8Data, au8Stack + uSkip, uRem);
+    if (0u != pstTx->u8Sensitive)
+    {
+      dm__plug_cli_zeroize(au8Stack, uTotal);
+    }
+    stBuf = uv_buf_init((char *)pstWr->au8Data, (unsigned int)uRem);
     if (0 != uv_write(&pstWr->stReq, pstStream, &stBuf, 1u, dm__plug_cli_on_write_done))
     {
+      if (0u != pstWr->u8Sensitive)
+      {
+        dm__plug_cli_zeroize(pstWr->au8Data, pstWr->uLen);
+      }
       free(pstWr);
       return -1;
     }
@@ -540,17 +599,23 @@ static int dm__plug_cli_stream_write(dm_io uv_stream_t *pstStream, dm_in const u
   {
     return -1;
   }
-  if (uLenA > 0u)
+  pstWr->uLen = uTotal;
+  pstWr->u8Sensitive = pstTx->u8Sensitive;
+  if ((pstTx->uLenA > 0u) && (NULL != pstTx->pu8A))
   {
-    memcpy(pstWr->au8Data, pu8A, uLenA);
+    memcpy(pstWr->au8Data, pstTx->pu8A, pstTx->uLenA);
   }
-  if (uLenB > 0u)
+  if ((pstTx->uLenB > 0u) && (NULL != pstTx->pu8B))
   {
-    memcpy(pstWr->au8Data + uLenA, pu8B, uLenB);
+    memcpy(pstWr->au8Data + pstTx->uLenA, pstTx->pu8B, pstTx->uLenB);
   }
   stBuf = uv_buf_init((char *)pstWr->au8Data, (unsigned int)uTotal);
   if (0 != uv_write(&pstWr->stReq, pstStream, &stBuf, 1u, dm__plug_cli_on_write_done))
   {
+    if (0u != pstWr->u8Sensitive)
+    {
+      dm__plug_cli_zeroize(pstWr->au8Data, pstWr->uLen);
+    }
     free(pstWr);
     return -1;
   }
@@ -574,6 +639,10 @@ static void dm__plug_cli_on_udp_send_done(dm_in uv_udp_send_t *pstReq, dm_in int
   dm_plug_client_t *pstCli = pstWrap->pstCli;
 
   (void)iStatus;
+  if (0u != pstWrap->u8Sensitive)
+  {
+    dm__plug_cli_zeroize(pstWrap->au8Data, pstWrap->uLen);
+  }
   free(pstWrap);
   if (pstCli->u32UdpInFlight > 0u)
   {
@@ -583,10 +652,10 @@ static void dm__plug_cli_on_udp_send_done(dm_in uv_udp_send_t *pstReq, dm_in int
   return;
 }
 
-static int dm__plug_cli_udp_write(dm_io dm_plug_client_t *pstCli, dm_in const uint8 *pu8A,
-                                  dm_in size_t uLenA, dm_in const uint8 *pu8B, dm_in size_t uLenB)
+static int dm__plug_cli_udp_write(dm_io dm_plug_client_t *pstCli,
+                                  dm_in const dm__plug_cli_tx_st *pstTx)
 {
-  size_t uTotal = uLenA + uLenB;
+  size_t uTotal = pstTx->uLenA + pstTx->uLenB;
   dm__plug_cli_udp_send_st *pstWrap = NULL;
   uv_buf_t stBuf;
 
@@ -599,17 +668,21 @@ static int dm__plug_cli_udp_write(dm_io dm_plug_client_t *pstCli, dm_in const ui
     uint8 au8Stack[DM__CLI_TX_FAST_MAX];
     int iSent = 0;
 
-    if (uLenA > 0u)
+    if ((pstTx->uLenA > 0u) && (NULL != pstTx->pu8A))
     {
-      memcpy(au8Stack, pu8A, uLenA);
+      memcpy(au8Stack, pstTx->pu8A, pstTx->uLenA);
     }
-    if (uLenB > 0u)
+    if ((pstTx->uLenB > 0u) && (NULL != pstTx->pu8B))
     {
-      memcpy(au8Stack + uLenA, pu8B, uLenB);
+      memcpy(au8Stack + pstTx->uLenA, pstTx->pu8B, pstTx->uLenB);
     }
     stBuf = uv_buf_init((char *)au8Stack, (unsigned int)uTotal);
     iSent =
         uv_udp_try_send(&pstCli->stUdp, &stBuf, 1u, (const struct sockaddr *)&pstCli->stPeerAddr);
+    if (0u != pstTx->u8Sensitive)
+    {
+      dm__plug_cli_zeroize(au8Stack, uTotal);
+    }
     if (iSent >= 0)
     {
       return 0;
@@ -625,13 +698,15 @@ static int dm__plug_cli_udp_write(dm_io dm_plug_client_t *pstCli, dm_in const ui
     return -1;
   }
   pstWrap->pstCli = pstCli;
-  if (uLenA > 0u)
+  pstWrap->uLen = uTotal;
+  pstWrap->u8Sensitive = pstTx->u8Sensitive;
+  if ((pstTx->uLenA > 0u) && (NULL != pstTx->pu8A))
   {
-    memcpy(pstWrap->au8Data, pu8A, uLenA);
+    memcpy(pstWrap->au8Data, pstTx->pu8A, pstTx->uLenA);
   }
-  if (uLenB > 0u)
+  if ((pstTx->uLenB > 0u) && (NULL != pstTx->pu8B))
   {
-    memcpy(pstWrap->au8Data + uLenA, pu8B, uLenB);
+    memcpy(pstWrap->au8Data + pstTx->uLenA, pstTx->pu8B, pstTx->uLenB);
   }
   stBuf = uv_buf_init((char *)pstWrap->au8Data, (unsigned int)uTotal);
   pstCli->u32UdpInFlight++;
@@ -639,6 +714,10 @@ static int dm__plug_cli_udp_write(dm_io dm_plug_client_t *pstCli, dm_in const ui
                        (const struct sockaddr *)&pstCli->stPeerAddr, dm__plug_cli_on_udp_send_done))
   {
     pstCli->u32UdpInFlight--;
+    if (0u != pstWrap->u8Sensitive)
+    {
+      dm__plug_cli_zeroize(pstWrap->au8Data, pstWrap->uLen);
+    }
     free(pstWrap);
     return -1;
   }
@@ -651,12 +730,16 @@ static int dm__plug_cli_tls_bio_send(dm_io void *pvCtx, dm_in const unsigned cha
                                      dm_in size_t uLen)
 {
   dm_plug_client_t *pstCli = (dm_plug_client_t *)pvCtx;
+  dm__plug_cli_tx_st stTx;
+
   if (0 != pstCli->bClosing)
   {
     return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
   }
-  if (0 != dm__plug_cli_stream_write((uv_stream_t *)&pstCli->stTcp, (const uint8 *)pu8Buf, uLen,
-                                     NULL, 0u))
+  memset(&stTx, 0, sizeof(stTx));
+  stTx.pu8A = (const uint8 *)pu8Buf;
+  stTx.uLenA = uLen;
+  if (0 != dm__plug_cli_stream_write((uv_stream_t *)&pstCli->stTcp, &stTx))
   {
     return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
   }
@@ -886,13 +969,14 @@ static void dm__plug_cli_tls_step_hs(dm_io dm_plug_client_t *pstCli)
   return;
 }
 
-static int dm__plug_cli_tls_write(dm_io dm_plug_client_t *pstCli, dm_in const uint8 *pu8A,
-                                  dm_in size_t uLenA, dm_in const uint8 *pu8B, dm_in size_t uLenB)
+static int dm__plug_cli_tls_write(dm_io dm_plug_client_t *pstCli,
+                                  dm_in const dm__plug_cli_tx_st *pstTx)
 {
-  size_t uTotal = uLenA + uLenB;
+  size_t uTotal = pstTx->uLenA + pstTx->uLenB;
   uint8 au8Stack[DM__CLI_TX_FAST_MAX];
   uint8 *pu8Buf = au8Stack;
   size_t uOff = 0u;
+  int iRc = 0;
 
   if (0u == pstCli->u8TlsHsDone)
   {
@@ -906,13 +990,13 @@ static int dm__plug_cli_tls_write(dm_io dm_plug_client_t *pstCli, dm_in const ui
       return -1;
     }
   }
-  if (uLenA > 0u)
+  if ((pstTx->uLenA > 0u) && (NULL != pstTx->pu8A))
   {
-    memcpy(pu8Buf, pu8A, uLenA);
+    memcpy(pu8Buf, pstTx->pu8A, pstTx->uLenA);
   }
-  if (uLenB > 0u)
+  if ((pstTx->uLenB > 0u) && (NULL != pstTx->pu8B))
   {
-    memcpy(pu8Buf + uLenA, pu8B, uLenB);
+    memcpy(pu8Buf + pstTx->uLenA, pstTx->pu8B, pstTx->uLenB);
   }
   while (uOff < uTotal)
   {
@@ -922,17 +1006,18 @@ static int dm__plug_cli_tls_write(dm_io dm_plug_client_t *pstCli, dm_in const ui
       uOff += (size_t)iRet;
       continue;
     }
-    if (pu8Buf != au8Stack)
-    {
-      free(pu8Buf);
-    }
-    return -1;
+    iRc = -1;
+    break;
+  }
+  if (0u != pstTx->u8Sensitive)
+  {
+    dm__plug_cli_zeroize(pu8Buf, uTotal);
   }
   if (pu8Buf != au8Stack)
   {
     free(pu8Buf);
   }
-  return 0;
+  return iRc;
 }
 #endif /* DM_ENABLE_TLS */
 
@@ -943,31 +1028,39 @@ static int dm__plug_cli_plug_send(dm_in void *pvUserdata, dm_in const void *pvHe
                                   dm_in size_t uBodyLen)
 {
   dm_plug_client_t *pstCli = (dm_plug_client_t *)pvUserdata;
+  dm__plug_cli_tx_st stTx;
 
-  if ((NULL == pstCli) || (0 != pstCli->bClosing))
+  if ((NULL == pstCli) || (0 != pstCli->bClosing) || ((uHeadLen > 0u) && (NULL == pvHead)) ||
+      ((uBodyLen > 0u) && (NULL == pvBody)))
   {
     return -1;
   }
+  memset(&stTx, 0, sizeof(stTx));
+  stTx.pu8A = (const uint8 *)pvHead;
+  stTx.uLenA = uHeadLen;
+  stTx.pu8B = (const uint8 *)pvBody;
+  stTx.uLenB = uBodyLen;
+  if ((NULL != pvHead) && (uHeadLen >= DM_FRAME_HEAD) &&
+      (0u != (((uint)((const uint8 *)pvHead)[3]) & (uint)DM_FRAME_F_SENSITIVE)))
+  {
+    stTx.u8Sensitive = 1u;
+  }
   if (DM_PLUG_PROTO_TCP == pstCli->u16Proto)
   {
-    return dm__plug_cli_stream_write((uv_stream_t *)&pstCli->stTcp, (const uint8 *)pvHead, uHeadLen,
-                                     (const uint8 *)pvBody, uBodyLen);
+    return dm__plug_cli_stream_write((uv_stream_t *)&pstCli->stTcp, &stTx);
   }
   if (DM_PLUG_PROTO_IPC == pstCli->u16Proto)
   {
-    return dm__plug_cli_stream_write((uv_stream_t *)&pstCli->stPipe, (const uint8 *)pvHead,
-                                     uHeadLen, (const uint8 *)pvBody, uBodyLen);
+    return dm__plug_cli_stream_write((uv_stream_t *)&pstCli->stPipe, &stTx);
   }
   if (DM_PLUG_PROTO_UDP == pstCli->u16Proto)
   {
-    return dm__plug_cli_udp_write(pstCli, (const uint8 *)pvHead, uHeadLen, (const uint8 *)pvBody,
-                                  uBodyLen);
+    return dm__plug_cli_udp_write(pstCli, &stTx);
   }
 #ifdef DM_ENABLE_TLS
   if (DM_PLUG_PROTO_TLS == pstCli->u16Proto)
   {
-    return dm__plug_cli_tls_write(pstCli, (const uint8 *)pvHead, uHeadLen, (const uint8 *)pvBody,
-                                  uBodyLen);
+    return dm__plug_cli_tls_write(pstCli, &stTx);
   }
 #endif
   return -1;
@@ -1221,6 +1314,7 @@ static void dm__plug_cli_exec_cmd(dm_io dm_plug_client_t *pstCli, dm_io dm__plug
     stOpt.u32TimeoutMs = u32TimeoutMs;
     stOpt.pfOnResp = dm__plug_cli_on_plug_resp;
     stOpt.pvUserdata = pstW;
+    stOpt.u8Flag = pstCmd->u8Flag;
 
     iRc = dm_plug_request(pstCli->pstPlug, &stOpt, &pstW->u32ReqID);
     if (DM_PLUG_OK != iRc)
@@ -1664,12 +1758,17 @@ int dm_plug_client_request(dm_io dm_plug_client_t *pstCli, dm_in const dm_plug_r
   {
     return DM_PLUG_ERR_ARG;
   }
+  if (0u != ((uint)pstReq->u8Flag & (~(uint)DM_FRAME_F_SENSITIVE)))
+  {
+    return DM_PLUG_ERR_ARG;
+  }
   memset(pstResp, 0, sizeof(*pstResp));
   memset(&stWait, 0, sizeof(stWait));
   memset(&stCmd, 0, sizeof(stCmd));
   stWait.pstRespOut = pstResp;
 
   stCmd.u8Kind = DM__CLI_CMD_REQ;
+  stCmd.u8Flag = pstReq->u8Flag;
   stCmd.u16ID = pstReq->u16OpID;
   stCmd.u16SubID = pstReq->u16SubOp;
   stCmd.u32TimeoutMs = pstReq->u32TimeoutMs;

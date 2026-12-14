@@ -32,12 +32,32 @@ file(GLOB module_manifests CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DI
      "${CMAKE_CURRENT_SOURCE_DIR}/*/CMakeLists.txt")
 foreach(manifest IN LISTS module_manifests)
   get_filename_component(module "${manifest}" DIRECTORY)
-  # 插件侧模块依赖 plug 构建选项:plug 需 DM_BUILD_PLUG;cmddm 需 DM_BUILD_PLUG 且 DM_BUILD_CMDDM
-  # (否则链接 dm_cmddm / dm_plug_static 会因对应库未构建而失败)。
+  # 按模块依赖与核心裁剪开关跳过对应测试目录
   if(module STREQUAL "plug" AND NOT DM_BUILD_PLUG)
     continue()
   endif()
-  if(module STREQUAL "cmddm" AND (NOT DM_BUILD_PLUG OR NOT DM_BUILD_CMDDM))
+  if(module STREQUAL "mod" AND
+     (NOT DM_ENABLE_MOD OR NOT DM_ENABLE_PROTO_TCP OR NOT DM_BUILD_PLUG))
+    continue()
+  endif()
+  if(module STREQUAL "cmddm" AND
+     (NOT DM_BUILD_PLUG OR NOT DM_BUILD_CMDDM OR NOT DM_BUILD_MAIN OR
+      NOT DM_ENABLE_SYS_SCENE OR NOT DM_ENABLE_MOD OR NOT DM_ENABLE_PROTO_TCP))
+    continue()
+  endif()
+  if(module STREQUAL "ext_http" AND NOT DM_EXT_HTTP)
+    continue()
+  endif()
+  if(module STREQUAL "ext_crypto" AND NOT DM_EXT_CRYPTO)
+    continue()
+  endif()
+  if(module STREQUAL "ext_sqlite" AND NOT DM_EXT_SQLITE)
+    continue()
+  endif()
+  if(module STREQUAL "ext_json" AND NOT DM_EXT_JSON)
+    continue()
+  endif()
+  if(module STREQUAL "ext_proc" AND NOT DM_EXT_PROC)
     continue()
   endif()
   add_subdirectory("${module}" "${module}")
