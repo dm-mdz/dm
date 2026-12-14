@@ -167,7 +167,7 @@ static _Atomic uint32 g_u32NextShard = 0u;
 static _Atomic uint64 g_u64BadFrees = 0u;
 static _Thread_local uint32 g_u32Shard = 0u;
 
-static const char *g_apcTagName[DM_MEM_TAG_COUNT] = {
+static _Atomic(const char *) g_apcTagName[DM_MEM_TAG_COUNT] = {
     [DM_MEM_TAG_UV_LOOP] = "uv_loop",
     [DM_MEM_TAG_UV_TIMER] = "uv_timer",
     [DM_MEM_TAG_UV_ASYNC] = "uv_async",
@@ -186,6 +186,7 @@ static const char *g_apcTagName[DM_MEM_TAG_COUNT] = {
     [DM_MEM_TAG_LINK_RX] = "link_rx",
     [DM_MEM_TAG_INFRA_HASH] = "infra.hash",
     [DM_MEM_TAG_INFRA_FLOCK] = "infra.flock",
+    [DM_MEM_TAG_INFRA_OS] = "infra.os",
     [DM_MEM_TAG_SERVICE_GATHER] = "svc.gather",
     [DM_MEM_TAG_MOD] = "mod",
     [DM_MEM_TAG_SCENARIO] = "scenario",
@@ -573,15 +574,16 @@ void dm_mem_tag_name(int iTag, const char *pcName)
 {
   if ((iTag >= 0) && (iTag < DM_MEM_TAG_COUNT))
   {
-    g_apcTagName[iTag] = pcName;
+    atomic_store_explicit(&g_apcTagName[iTag], pcName, memory_order_release);
   }
+  return;
 }
 
 const char *dm_mem_tag_get_name(int iTag)
 {
   if ((iTag >= 0) && (iTag < DM_MEM_TAG_COUNT))
   {
-    return g_apcTagName[iTag];
+    return atomic_load_explicit(&g_apcTagName[iTag], memory_order_acquire);
   }
   return NULL;
 }
@@ -826,6 +828,20 @@ size_t dm_mem_tag_count(void)
   return (size_t)u64Tot;
 }
 
+size_t dm_mem_leaked_bytes(void)
+{
+  uint64 u64Tot = 0u;
+  int i = 0;
+
+  for (i = 0; i < DM_MEM_TAG_COUNT; i++)
+  {
+    dm_mem_tag_stat_st st;
+    dm_mem_tag_stat(i, &st);
+    u64Tot += st.u64LiveBytes;
+  }
+  return (size_t)u64Tot;
+}
+
 uint64 dm_mem_bad_free_count(void)
 {
   return atomic_load_explicit(&g_u64BadFrees, memory_order_relaxed);
@@ -871,8 +887,9 @@ void dm_mem_dump(void)
     dm_mem_tag_stat(i, &st);
     if ((st.u64LiveBlocks > 0u) || (st.u64TotalAllocs > 0u))
     {
+      const char *pcTag = atomic_load_explicit(&g_apcTagName[i], memory_order_acquire);
       fprintf(stderr, "  [%-14s] live=%llu blk (%llu B) | total_allocs=%llu\n",
-              g_apcTagName[i] ? g_apcTagName[i] : "unknown", (unsigned long long)st.u64LiveBlocks,
+              (NULL != pcTag) ? pcTag : "unknown", (unsigned long long)st.u64LiveBlocks,
               (unsigned long long)st.u64LiveBytes, (unsigned long long)st.u64TotalAllocs);
       u64LB += st.u64LiveBlocks;
       u64LY += st.u64LiveBytes;
@@ -909,6 +926,22 @@ void dm_mem_dump(void)
     }
   }
 #endif
+}
+
+void dm_mem_zeroize(void *pvBuf, size_t uLen)
+{
+  volatile unsigned char *volatile pu8Cur = (volatile unsigned char *)pvBuf;
+  size_t uIdx = 0u;
+
+  if ((NULL == pvBuf) || (0u == uLen))
+  {
+    return;
+  }
+  for (uIdx = 0u; uIdx < uLen; uIdx++)
+  {
+    pu8Cur[uIdx] = 0u;
+  }
+  return;
 }
 
 void dm_mem_tag_dump(void)

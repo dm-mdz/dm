@@ -36,9 +36,32 @@ void *dm_mem_tag_alloc(dm_in size_t uSize, dm_in int iTag);
 void *dm_mem_tag_calloc(dm_in size_t uCount, dm_in size_t uSize, dm_in int iTag);
 void *dm_mem_tag_realloc(dm_io void *pvPtr, dm_in size_t uSize);
 void dm_mem_tag_free(dm_io void *pvPtr);
+/* 安全擦零敏感内存（volatile 逐字节写防 -O3 死存储消除；pvBuf==NULL 或 uLen==0 安全空操作） */
+void dm_mem_zeroize(dm_io void *pvBuf, dm_in size_t uLen);
+
+/* 预留:210~225  外部可选扩展模块中立标签槽（由各扩展调用 dm_mem_tag_name() 动态登记展示名） */
+#define DM_MEM_TAG_EXT_BASE 210
+#define DM_MEM_TAG_EXT_0 210
+#define DM_MEM_TAG_EXT_1 211
+#define DM_MEM_TAG_EXT_2 212
+#define DM_MEM_TAG_EXT_3 213
+#define DM_MEM_TAG_EXT_4 214
+#define DM_MEM_TAG_EXT_5 215
+#define DM_MEM_TAG_EXT_6 216
+#define DM_MEM_TAG_EXT_7 217
+#define DM_MEM_TAG_EXT_8 218
+#define DM_MEM_TAG_EXT_9 219
+#define DM_MEM_TAG_EXT_10 220
+#define DM_MEM_TAG_EXT_11 221
+#define DM_MEM_TAG_EXT_12 222
+#define DM_MEM_TAG_EXT_13 223
+#define DM_MEM_TAG_EXT_14 224
+#define DM_MEM_TAG_EXT_15 225
 
 /* 现网定位与内存运维 */
 size_t dm_mem_tag_count(void);
+/* 汇总全部业务内存标签的当前存活字节总数（供测试与现网健康探针执行 0 泄漏断言） */
+size_t dm_mem_leaked_bytes(void);
 void dm_mem_tag_stat(dm_in int iTag, dm_out dm_mem_tag_stat_st *pstOut);
 uint64 dm_mem_bad_free_count(void);
 void dm_mem_dump(void);

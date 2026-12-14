@@ -1,0 +1,1099 @@
+/**
+ ******************************************************************************
+ * @file    test_ext_http.c
+ * @brief   DM 可选扩展 dm_ext_http（DM_EXT_HTTP=ON）全量单元测试。
+ *          覆盖 HTTP/1.1 Keep-Alive/chunked/限额/Slowloris/DNS 重绑定、
+ *          流式大请求体路由、自定义 X- 头、port=0 回读、WebSocket RFC 6455 与 SSE 背压。
+ ******************************************************************************
+ */
+
+#include <dm.h>
+#include <dm/http.h>
+#include <dm/link.h>
+#include <dm/link_http.h>
+#include <dm/mem.h>
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#if !defined(_WIN32)
+#include <signal.h>
+#endif
+
+static int g_iPass = 0;
+static int g_iFail = 0;
+
+#define TEST_CASE(name) printf("-- %s\n", (name))
+#define TEST_CHECK(expr)                                                                           \
+  do                                                                                               \
+  {                                                                                                \
+    if (expr)                                                                                      \
+    {                                                                                              \
+      g_iPass++;                                                                                   \
+    }                                                                                              \
+    else                                                                                           \
+    {                                                                                              \
+      g_iFail++;                                                                                   \
+      printf("   FAIL %d  %s\n", __LINE__, #expr);                                                 \
+    }                                                                                              \
+  } while (0)
+
+static uint64 test__mod_live_bytes(void)
+{
+  static const int s_aiTags[] = {
+      DM_MEM_TAG_EXT_2,   DM_MEM_TAG_EXT_3,      DM_MEM_TAG_LINK_CONN, DM_MEM_TAG_LINK_TX,
+      DM_MEM_TAG_LINK_RX, DM_MEM_TAG_LINK_FRAME, DM_MEM_TAG_UV_TIMER,
+  };
+  uint64 u64Total = 0u;
+  size_t uI = 0u;
+
+  for (uI = 0u; uI < ARRAY_SIZE(s_aiTags); uI++)
+  {
+    dm_mem_tag_stat_st stS;
+    memset(&stS, 0, sizeof(stS));
+    dm_mem_tag_stat(s_aiTags[uI], &stS);
+    u64Total += stS.u64LiveBytes;
+  }
+  return u64Total;
+}
+
+#define TEST_HTTP_PORT_1 18421u
+#define TEST_HTTP_PORT_2 18422u
+#define TEST_HTTP_PORT_3 18423u
+#define TEST_HTTP_PORT_4 18424u
+#define TEST_HTTP_PORT_5 18425u
+
+typedef struct test__cli_buf
+{
+  dm_tcp_st stTcp;
+  dm_connect_st stConn;
+  uint8 *pu8Send;
+  uint32 u32SendLen;
+  uint8 *pu8Rx;
+  uint32 u32RxLen;
+  uint32 u32RxCap;
+  uint32 u32WantRx;
+  int iWaitEof;
+  int iDone;
+  int iErr;
+  int iCloseWhenReady;
+  uint64 u64OpenMs;
+  uint64 u64CloseMs;
+} test__cli_buf_st;
+
+typedef struct test__cli_write
+{
+  dm_write_st stReq;
+  uint8 *pu8Data;
+} test__cli_write_st;
+
+static void test__cli_on_alloc(dm_in dm_handle_st *pstHandle, dm_in size_t uSuggested,
+                               dm_out dm_buf_st *pstBuf)
+{
+  (void)pstHandle;
+  if (uSuggested > 65536u)
+  {
+    uSuggested = 65536u;
+  }
+  pstBuf->base = (char *)dm_malloc(uSuggested);
+  pstBuf->len = (NULL != pstBuf->base) ? uSuggested : 0u;
+  return;
+}
+
+static void test__cli_on_write(dm_in dm_write_st *pstReq, dm_in int iStatus)
+{
+  test__cli_write_st *pstW = (test__cli_write_st *)pstReq->data;
+
+  (void)iStatus;
+  if (NULL != pstW)
+  {
+    dm_free(pstW->pu8Data);
+    dm_free(pstW);
+  }
+  return;
+}
+
+static void test__cli_send_raw(test__cli_buf_st *pstCli, const uint8 *pu8Data, uint32 u32Len)
+{
+  test__cli_write_st *pstW = (test__cli_write_st *)dm_malloc(sizeof(test__cli_write_st));
+  dm_buf_st stBuf;
+
+  if (NULL == pstW)
+  {
+    return;
+  }
+  memset(pstW, 0, sizeof(*pstW));
+  pstW->pu8Data = (uint8 *)dm_malloc((size_t)u32Len);
+  if (NULL == pstW->pu8Data)
+  {
+    dm_free(pstW);
+    return;
+  }
+  memcpy(pstW->pu8Data, pu8Data, (size_t)u32Len);
+  pstW->stReq.data = pstW;
+  stBuf = dm_buf_init((char *)pstW->pu8Data, u32Len);
+  if (DM_SUCCESS !=
+      dm_write(&pstW->stReq, (dm_stream_st *)&pstCli->stTcp, &stBuf, 1u, test__cli_on_write))
+  {
+    dm_free(pstW->pu8Data);
+    dm_free(pstW);
+  }
+  return;
+}
+
+static void test__cli_on_close(dm_in dm_handle_st *pstHandle)
+{
+  test__cli_buf_st *pstCli = (test__cli_buf_st *)pstHandle;
+  pstCli->u64CloseMs = dm_now(dm_default_loop());
+  pstCli->iDone = 1;
+  return;
+}
+
+static void test__cli_close(test__cli_buf_st *pstCli)
+{
+  if (!dm_is_closing((dm_handle_st *)&pstCli->stTcp))
+  {
+    dm_close((dm_handle_st *)&pstCli->stTcp, test__cli_on_close);
+  }
+  return;
+}
+
+static void test__cli_on_read(dm_in dm_stream_st *pstStream, dm_in ssize_t iNRead,
+                              dm_in const dm_buf_st *pstBuf)
+{
+  test__cli_buf_st *pstCli = (test__cli_buf_st *)pstStream;
+
+  if (iNRead > 0)
+  {
+    uint32 u32Add = (uint32)iNRead;
+    if ((pstCli->u32RxLen + u32Add + 1u) > pstCli->u32RxCap)
+    {
+      uint32 u32NewCap = (pstCli->u32RxCap > 0u) ? (pstCli->u32RxCap * 2u) : 1024u;
+      while (u32NewCap < (pstCli->u32RxLen + u32Add + 1u))
+      {
+        u32NewCap *= 2u;
+      }
+      pstCli->pu8Rx = (uint8 *)dm_realloc(pstCli->pu8Rx, (size_t)u32NewCap);
+      pstCli->u32RxCap = u32NewCap;
+    }
+    memcpy(pstCli->pu8Rx + pstCli->u32RxLen, pstBuf->base, (size_t)u32Add);
+    pstCli->u32RxLen += u32Add;
+    pstCli->pu8Rx[pstCli->u32RxLen] = '\0';
+    if ((0 == pstCli->iWaitEof) && (pstCli->u32WantRx > 0u) &&
+        (pstCli->u32RxLen >= pstCli->u32WantRx) && (0 != pstCli->iCloseWhenReady))
+    {
+      test__cli_close(pstCli);
+    }
+  }
+  else if (iNRead < 0)
+  {
+    pstCli->iErr = (int)iNRead;
+    test__cli_close(pstCli);
+  }
+  if (NULL != pstBuf->base)
+  {
+    dm_free(pstBuf->base);
+  }
+  return;
+}
+
+static void test__cli_on_connect(dm_in dm_connect_st *pstReq, dm_in int iStatus)
+{
+  test__cli_buf_st *pstCli = (test__cli_buf_st *)pstReq->data;
+
+  if (DM_SUCCESS != iStatus)
+  {
+    pstCli->iErr = iStatus;
+    test__cli_close(pstCli);
+    return;
+  }
+  pstCli->u64OpenMs = dm_now(dm_default_loop());
+  (void)dm_read_start((dm_stream_st *)&pstCli->stTcp, test__cli_on_alloc, test__cli_on_read);
+  if ((NULL != pstCli->pu8Send) && (pstCli->u32SendLen > 0u))
+  {
+    test__cli_send_raw(pstCli, pstCli->pu8Send, pstCli->u32SendLen);
+  }
+  return;
+}
+
+static void test__cli_run_once(uint16 u16Port, const uint8 *pu8Send, uint32 u32SendLen,
+                               int iWaitEof, uint32 u32WantRx, test__cli_buf_st *pstCli)
+{
+  struct sockaddr_in stAddr;
+
+  memset(pstCli, 0, sizeof(*pstCli));
+  pstCli->pu8Send = (uint8 *)pu8Send;
+  pstCli->u32SendLen = u32SendLen;
+  pstCli->iWaitEof = iWaitEof;
+  pstCli->u32WantRx = u32WantRx;
+  pstCli->iCloseWhenReady = (0 == iWaitEof) ? 1 : 0;
+
+  (void)dm_ip4_addr("127.0.0.1", (int)u16Port, &stAddr);
+  (void)dm_tcp_init(dm_default_loop(), &pstCli->stTcp);
+  pstCli->stConn.data = pstCli;
+  (void)dm_tcp_connect(&pstCli->stConn, &pstCli->stTcp, (const struct sockaddr *)&stAddr,
+                       test__cli_on_connect);
+  while (0 == pstCli->iDone)
+  {
+    (void)dm_run(dm_default_loop(), DM_RUN_ONCE);
+  }
+  return;
+}
+
+static void test__cli_free(test__cli_buf_st *pstCli)
+{
+  if (NULL != pstCli->pu8Rx)
+  {
+    dm_free(pstCli->pu8Rx);
+    pstCli->pu8Rx = NULL;
+  }
+  return;
+}
+
+/* ---- TC-DM-007 回调与状态 ---- */
+static dm_conn_id_t g_u64KaConnID = DM_CONN_ID_INVALID;
+static uint32 g_u32KaHits = 0u;
+static uint32 g_u32KaSameConn = 0u;
+static int g_iChunkedOk = 0;
+
+static void test__http_echo_cb(dm_in const dm_http_req_st *pstReq, dm_io void *pvUser)
+{
+  char acResp[64];
+  int iLen = 0;
+
+  (void)pvUser;
+  if (0 == strcmp(pstReq->pcPath, "/api/ka"))
+  {
+    g_u32KaHits++;
+    if (DM_CONN_ID_INVALID == g_u64KaConnID)
+    {
+      g_u64KaConnID = pstReq->u64ConnID;
+      g_u32KaSameConn = 1u;
+    }
+    else if (g_u64KaConnID == pstReq->u64ConnID)
+    {
+      g_u32KaSameConn++;
+    }
+    if ((NULL != pstReq->pu8Body) && (11u == pstReq->u32BodyLen) &&
+        (0 == memcmp(pstReq->pu8Body, "hello-chunk", 11u)))
+    {
+      g_iChunkedOk = 1;
+    }
+    iLen = snprintf(acResp, sizeof(acResp), "ok-%u", g_u32KaHits);
+    (void)dm_http_reply(pstReq->u64ConnID, 200, "text/plain", acResp, (uint32)iLen);
+    return;
+  }
+  (void)dm_http_reply(pstReq->u64ConnID, 200, "text/plain", "pong", 4u);
+  return;
+}
+
+static void test__tc_dm_007_keepalive_and_limits(void)
+{
+  test__cli_buf_st stCli;
+  char acKaReqs[1024];
+  int iOff = 0;
+  char *pcBigHdr = NULL;
+  char *pcBigBody = NULL;
+  int iLen = 0;
+
+  TEST_CASE("TC-DM-007: HTTP Keep-Alive x5, chunked, >16KB hdr, >1MB body, traversal & %00");
+  TEST_CHECK(DM_OK == dm_link_init());
+  TEST_CHECK(DM_OK == dm_http_config_set(NULL));
+  TEST_CHECK(DM_OK == dm_ext_http_register());
+  TEST_CHECK(DM_OK == dm_ext_http_register()); /* 幂等 */
+  TEST_CHECK(NULL != dm_link_proto_find(DM_LINK_PROTO_HTTP));
+  TEST_CHECK(NULL != dm_link_proto_find(DM_LINK_PROTO_WS));
+  TEST_CHECK(DM_OK == dm_http_route("/api", test__http_echo_cb, NULL));
+  TEST_CHECK(DM_EXISTS == dm_http_route("/api", test__http_echo_cb, NULL));
+  TEST_CHECK(DM_OK == dm_link_listen(DM_LINK_PROTO_HTTP, "127.0.0.1", TEST_HTTP_PORT_1));
+
+  /* 1) 同连接 5 次 Keep-Alive（含 1 次 chunked POST + 1 次 Authorization 敏感头） */
+  g_u64KaConnID = DM_CONN_ID_INVALID;
+  g_u32KaHits = 0u;
+  g_u32KaSameConn = 0u;
+  g_iChunkedOk = 0;
+  iOff =
+      snprintf(acKaReqs, sizeof(acKaReqs),
+               "GET /api/ka?n=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer topsec\r\n\r\n"
+               "GET /api/ka?n=2 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+               "POST /api/ka HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+               "5\r\nhello\r\n6\r\n-chunk\r\n0\r\n\r\n"
+               "GET /api/ka?n=4 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+               "GET /api/ka?n=5 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+  test__cli_run_once(TEST_HTTP_PORT_1, (const uint8 *)acKaReqs, (uint32)iOff, 1, 0u, &stCli);
+  TEST_CHECK(5u == g_u32KaHits);
+  TEST_CHECK(5u == g_u32KaSameConn);
+  TEST_CHECK(1 == g_iChunkedOk);
+  TEST_CHECK((NULL != stCli.pu8Rx) && (NULL != strstr((const char *)stCli.pu8Rx, "ok-5")));
+  test__cli_free(&stCli);
+
+  /* 2) 20 KB 请求头 -> 431 并关连 */
+  pcBigHdr = (char *)dm_malloc(21000u);
+  TEST_CHECK(NULL != pcBigHdr);
+  iLen = snprintf(pcBigHdr, 21000u, "GET /api/ping HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Big: ");
+  memset(pcBigHdr + iLen, 'A', 20000u);
+  memcpy(pcBigHdr + iLen + 20000u, "\r\n\r\n", 4u);
+  test__cli_run_once(TEST_HTTP_PORT_1, (const uint8 *)pcBigHdr, (uint32)(iLen + 20004), 1, 0u,
+                     &stCli);
+  TEST_CHECK((NULL != stCli.pu8Rx) && (NULL != strstr((const char *)stCli.pu8Rx, "431")));
+  test__cli_free(&stCli);
+  dm_free(pcBigHdr);
+
+  /* 3) 1.5 MB 请求体 -> 413 Payload Too Large 并关连 */
+  pcBigBody = (char *)dm_malloc(1024u);
+  TEST_CHECK(NULL != pcBigBody);
+  iLen = snprintf(pcBigBody, 1024u,
+                  "POST /api/ping HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                  "Content-Length: 1572864\r\n\r\nhello");
+  test__cli_run_once(TEST_HTTP_PORT_1, (const uint8 *)pcBigBody, (uint32)iLen, 1, 0u, &stCli);
+  TEST_CHECK((NULL != stCli.pu8Rx) && (NULL != strstr((const char *)stCli.pu8Rx, "413")));
+  test__cli_free(&stCli);
+  dm_free(pcBigBody);
+
+  /* 4) 路径穿越 .. 与 %00 与畸形报文 -> 400 Bad Request */
+  {
+    const char *pcTrav = "GET /api/../secret HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+    const char *pcNull = "GET /api/a%00b HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+    const char *pcBad = "BADMETHOD_BROKEN\r\n\r\n";
+
+    test__cli_run_once(TEST_HTTP_PORT_1, (const uint8 *)pcTrav, (uint32)strlen(pcTrav), 1, 0u,
+                       &stCli);
+    TEST_CHECK((NULL != stCli.pu8Rx) && (NULL != strstr((const char *)stCli.pu8Rx, "400")));
+    test__cli_free(&stCli);
+
+    test__cli_run_once(TEST_HTTP_PORT_1, (const uint8 *)pcNull, (uint32)strlen(pcNull), 1, 0u,
+                       &stCli);
+    TEST_CHECK((NULL != stCli.pu8Rx) && (NULL != strstr((const char *)stCli.pu8Rx, "400")));
+    test__cli_free(&stCli);
+
+    test__cli_run_once(TEST_HTTP_PORT_1, (const uint8 *)pcBad, (uint32)strlen(pcBad), 1, 0u,
+                       &stCli);
+    TEST_CHECK((NULL != stCli.pu8Rx) && (NULL != strstr((const char *)stCli.pu8Rx, "400")));
+    test__cli_free(&stCli);
+  }
+
+  dm_link_fini();
+  (void)dm_run(dm_default_loop(), DM_RUN_DEFAULT);
+  TEST_CHECK(0u == test__mod_live_bytes());
+  return;
+}
+
+/* ---- TC-DM-008: Slowloris 与 DNS 重绑定 ---- */
+static void test__tc_dm_008_slowloris_and_dns_rebind(void)
+{
+  dm_http_opt_st stOpt;
+  test__cli_buf_st stCli;
+  uint64 u64Elapsed = 0u;
+
+  TEST_CASE("TC-DM-008: Slowloris header timeout & localhost-only Host/Origin 403");
+  memset(&stOpt, 0, sizeof(stOpt));
+  stOpt.u32HeaderTimeoutMs = 1000u;
+  stOpt.bLocalhostOnly = DM_TRUE;
+  TEST_CHECK(DM_OK == dm_http_config_set(&stOpt));
+  TEST_CHECK(DM_OK == dm_link_init());
+  TEST_CHECK(DM_OK == dm_ext_http_register());
+  TEST_CHECK(DM_OK == dm_http_route("/api", test__http_echo_cb, NULL));
+  TEST_CHECK(DM_OK == dm_link_listen(DM_LINK_PROTO_HTTP, "127.0.0.1", TEST_HTTP_PORT_2));
+
+  /* 1) 半包请求头静默等待 -> 1000ms~1400ms 服务端主动断连 */
+  {
+    const char *pcHalf = "GET /api/ping HTTP/1.1\r\nHost: 127.0.0.1\r\n";
+    test__cli_run_once(TEST_HTTP_PORT_2, (const uint8 *)pcHalf, (uint32)strlen(pcHalf), 1, 0u,
+                       &stCli);
+    u64Elapsed = stCli.u64CloseMs - stCli.u64OpenMs;
+    TEST_CHECK((u64Elapsed >= 900u) && (u64Elapsed <= 1500u));
+    test__cli_free(&stCli);
+  }
+
+  /* 2) 非本机 Host 与非白名单 Origin -> 403；合法 127.0.0.1 -> 200 */
+  {
+    const char *pcEvilHost = "GET /api/ping HTTP/1.1\r\nHost: evil.com\r\n\r\n";
+    const char *pcEvilOrig = "GET /api/ping HTTP/1.1\r\nHost: 127.0.0.1:18422\r\n"
+                             "Origin: https://evil.com\r\n\r\n";
+    const char *pcGood = "GET /api/ping HTTP/1.1\r\nHost: 127.0.0.1:18422\r\n"
+                         "Origin: http://localhost:3000\r\nConnection: close\r\n\r\n";
+
+    test__cli_run_once(TEST_HTTP_PORT_2, (const uint8 *)pcEvilHost, (uint32)strlen(pcEvilHost), 1,
+                       0u, &stCli);
+    TEST_CHECK((NULL != stCli.pu8Rx) && (NULL != strstr((const char *)stCli.pu8Rx, "403")));
+    test__cli_free(&stCli);
+
+    test__cli_run_once(TEST_HTTP_PORT_2, (const uint8 *)pcEvilOrig, (uint32)strlen(pcEvilOrig), 1,
+                       0u, &stCli);
+    TEST_CHECK((NULL != stCli.pu8Rx) && (NULL != strstr((const char *)stCli.pu8Rx, "403")));
+    test__cli_free(&stCli);
+
+    test__cli_run_once(TEST_HTTP_PORT_2, (const uint8 *)pcGood, (uint32)strlen(pcGood), 1, 0u,
+                       &stCli);
+    TEST_CHECK((NULL != stCli.pu8Rx) && (NULL != strstr((const char *)stCli.pu8Rx, "200 OK")));
+    test__cli_free(&stCli);
+  }
+
+  TEST_CHECK(DM_OK == dm_http_config_set(NULL));
+  dm_link_fini();
+  (void)dm_run(dm_default_loop(), DM_RUN_DEFAULT);
+  TEST_CHECK(0u == test__mod_live_bytes());
+  return;
+}
+
+/* ---- TC-DM-009: WebSocket RFC 6455 分片/大包/掩码/超限/Ping/敏感帧 ---- */
+static uint32 g_u32WsMsgs = 0u;
+static int g_iWsFragOk = 0;
+static int g_iWsBigOk = 0;
+static uint16 g_u16WsLastClose = 0u;
+
+static void test__ws_on_msg(dm_in dm_conn_id_t u64ConnID, dm_in bool_t bBinary,
+                            dm_in const uint8 *pu8Data, dm_in uint32 u32Len, dm_io void *pvUser)
+{
+  (void)pvUser;
+  g_u32WsMsgs++;
+  if ((DM_FALSE == bBinary) && (15u == u32Len) && (0 == memcmp(pu8Data, "part1part2part3", 15u)))
+  {
+    g_iWsFragOk = 1;
+    (void)dm_ws_send_sensitive(u64ConnID, DM_FALSE, "secret-ack", 10u);
+    return;
+  }
+  if ((DM_TRUE == bBinary) && (70000u == u32Len))
+  {
+    g_iWsBigOk = (0x5Au == pu8Data[0]) && (0x5Au == pu8Data[69999]) ? 1 : 0;
+    (void)dm_ws_send(u64ConnID, DM_TRUE, pu8Data, u32Len);
+  }
+  return;
+}
+
+static void test__ws_on_close(dm_in dm_conn_id_t u64ConnID, dm_in uint16 u16Code,
+                              dm_io void *pvUser)
+{
+  (void)u64ConnID;
+  (void)pvUser;
+  g_u16WsLastClose = u16Code;
+  return;
+}
+
+static uint32 test__ws_build_client_frame(uint8 *pu8Out, uint8 u8Fin, uint8 u8Op, uint8 u8Mask,
+                                          const uint8 *pu8Pay, uint32 u32Len)
+{
+  static const uint8 s_au8Mask[4] = {0x37u, 0xFAu, 0x21u, 0x3Du};
+  uint32 u32Pos = 0u;
+  uint32 u32I = 0u;
+
+  pu8Out[u32Pos++] = (uint8)(((u8Fin ? 0x80u : 0u) | (u8Op & 0x0Fu)));
+  if (u32Len <= 125u)
+  {
+    pu8Out[u32Pos++] = (uint8)((u8Mask ? 0x80u : 0u) | u32Len);
+  }
+  else if (u32Len <= 65535u)
+  {
+    pu8Out[u32Pos++] = (uint8)((u8Mask ? 0x80u : 0u) | 126u);
+    pu8Out[u32Pos++] = (uint8)((u32Len >> 8u) & 0xFFu);
+    pu8Out[u32Pos++] = (uint8)(u32Len & 0xFFu);
+  }
+  else
+  {
+    pu8Out[u32Pos++] = (uint8)((u8Mask ? 0x80u : 0u) | 127u);
+    pu8Out[u32Pos++] = 0u;
+    pu8Out[u32Pos++] = 0u;
+    pu8Out[u32Pos++] = 0u;
+    pu8Out[u32Pos++] = 0u;
+    pu8Out[u32Pos++] = (uint8)((u32Len >> 24u) & 0xFFu);
+    pu8Out[u32Pos++] = (uint8)((u32Len >> 16u) & 0xFFu);
+    pu8Out[u32Pos++] = (uint8)((u32Len >> 8u) & 0xFFu);
+    pu8Out[u32Pos++] = (uint8)(u32Len & 0xFFu);
+  }
+  if (0u != u8Mask)
+  {
+    memcpy(pu8Out + u32Pos, s_au8Mask, 4u);
+    u32Pos += 4u;
+  }
+  for (u32I = 0u; u32I < u32Len; u32I++)
+  {
+    pu8Out[u32Pos + u32I] =
+        (0u != u8Mask) ? (uint8)(pu8Pay[u32I] ^ s_au8Mask[u32I & 3u]) : pu8Pay[u32I];
+  }
+  return u32Pos + u32Len;
+}
+
+static void test__tc_dm_009_ws_rfc6455(void)
+{
+  static const char s_acWsReq[] = "GET /ws/echo HTTP/1.1\r\n"
+                                  "Host: 127.0.0.1\r\n"
+                                  "Upgrade: websocket\r\n"
+                                  "Connection: Upgrade\r\n"
+                                  "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                                  "Sec-WebSocket-Version: 13\r\n\r\n";
+  test__cli_buf_st stCli;
+  uint8 *pu8Pkt = NULL;
+  uint32 u32Off = 0u;
+  uint8 *pu8Big = NULL;
+
+  TEST_CASE("TC-DM-009: WS RFC 6455 accept, 3-frag, 70KB, Ping->Pong, MASK=0(1002), >1MB(1009)");
+  TEST_CHECK(DM_OK == dm_link_init());
+  TEST_CHECK(DM_OK == dm_ext_http_register());
+  TEST_CHECK(DM_OK == dm_ws_route("/ws/echo", test__ws_on_msg, test__ws_on_close, NULL));
+  TEST_CHECK(DM_OK == dm_link_listen(DM_LINK_PROTO_HTTP, "127.0.0.1", TEST_HTTP_PORT_3));
+
+  /* 1) 握手 + 3 片分片 + 70KB 大载荷 + Ping + Close(1000) 一次性粘包流测试 */
+  g_u32WsMsgs = 0u;
+  g_iWsFragOk = 0;
+  g_iWsBigOk = 0;
+  g_u16WsLastClose = 0u;
+
+  pu8Pkt = (uint8 *)dm_malloc(80000u);
+  pu8Big = (uint8 *)dm_malloc(70000u);
+  TEST_CHECK((NULL != pu8Pkt) && (NULL != pu8Big));
+  memset(pu8Big, 0x5A, 70000u);
+
+  memcpy(pu8Pkt, s_acWsReq, sizeof(s_acWsReq) - 1u);
+  u32Off = (uint32)(sizeof(s_acWsReq) - 1u);
+  u32Off += test__ws_build_client_frame(pu8Pkt + u32Off, 0u, 1u, 1u, (const uint8 *)"part1", 5u);
+  u32Off += test__ws_build_client_frame(pu8Pkt + u32Off, 0u, 0u, 1u, (const uint8 *)"part2", 5u);
+  u32Off += test__ws_build_client_frame(pu8Pkt + u32Off, 1u, 0u, 1u, (const uint8 *)"part3", 5u);
+  u32Off += test__ws_build_client_frame(pu8Pkt + u32Off, 1u, 2u, 1u, pu8Big, 70000u);
+  u32Off += test__ws_build_client_frame(pu8Pkt + u32Off, 1u, 9u, 1u, (const uint8 *)"ping!", 5u);
+  {
+    uint8 au8Close1000[2] = {0x03u, 0xE8u};
+    u32Off += test__ws_build_client_frame(pu8Pkt + u32Off, 1u, 8u, 1u, au8Close1000, 2u);
+  }
+  test__cli_run_once(TEST_HTTP_PORT_3, pu8Pkt, u32Off, 1, 0u, &stCli);
+  TEST_CHECK(1 == g_iWsFragOk);
+  TEST_CHECK(1 == g_iWsBigOk);
+  TEST_CHECK(1000u == g_u16WsLastClose);
+  TEST_CHECK((NULL != stCli.pu8Rx) &&
+             (NULL != strstr((const char *)stCli.pu8Rx, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")));
+  /* 验证收到敏感回包 "secret-ack"、70KB 回包与 Pong "ping!" */
+  {
+    const char *pcHdrEnd =
+        (NULL != stCli.pu8Rx) ? strstr((const char *)stCli.pu8Rx, "\r\n\r\n") : NULL;
+    TEST_CHECK(NULL != pcHdrEnd);
+    if (NULL != pcHdrEnd)
+    {
+      const uint8 *pu8F = (const uint8 *)(pcHdrEnd + 4u);
+      size_t uRem = stCli.u32RxLen - (size_t)(pu8F - stCli.pu8Rx);
+      /* 帧 1: text "secret-ack" (2 + 10 = 12B) */
+      TEST_CHECK((uRem >= 12u) && (0x81u == pu8F[0]) && (10u == pu8F[1]) &&
+                 (0 == memcmp(pu8F + 2u, "secret-ack", 10u)));
+      pu8F += 12u;
+      uRem -= 12u;
+      /* 帧 2: binary 70000B (10 + 70000 = 70010B) */
+      TEST_CHECK((uRem >= 70010u) && (0x82u == pu8F[0]) && (127u == pu8F[1]) &&
+                 (0x5Au == pu8F[10]) && (0x5Au == pu8F[70009]));
+      pu8F += 70010u;
+      uRem -= 70010u;
+      /* 帧 3: Pong "ping!" (2 + 5 = 7B) */
+      TEST_CHECK((uRem >= 7u) && (0x8Au == pu8F[0]) && (5u == pu8F[1]) &&
+                 (0 == memcmp(pu8F + 2u, "ping!", 5u)));
+    }
+  }
+  test__cli_free(&stCli);
+  dm_free(pu8Big);
+
+  /* 2) 无掩码帧 MASK=0 -> Close 1002 并断连 */
+  g_u16WsLastClose = 0u;
+  memcpy(pu8Pkt, s_acWsReq, sizeof(s_acWsReq) - 1u);
+  u32Off = (uint32)(sizeof(s_acWsReq) - 1u);
+  u32Off += test__ws_build_client_frame(pu8Pkt + u32Off, 1u, 1u, 0u, (const uint8 *)"bad", 3u);
+  test__cli_run_once(TEST_HTTP_PORT_3, pu8Pkt, u32Off, 1, 0u, &stCli);
+  TEST_CHECK(1002u == g_u16WsLastClose);
+  {
+    const char *pcEnd =
+        (NULL != stCli.pu8Rx) ? strstr((const char *)stCli.pu8Rx, "\r\n\r\n") : NULL;
+    TEST_CHECK((NULL != pcEnd) && ((size_t)(stCli.u32RxLen - (size_t)((const uint8 *)(pcEnd + 4u) -
+                                                                      stCli.pu8Rx)) >= 4u));
+    if (NULL != pcEnd)
+    {
+      const uint8 *pu8C = (const uint8 *)(pcEnd + 4u);
+      TEST_CHECK((0x88u == pu8C[0]) && (2u == pu8C[1]) && (0x03u == pu8C[2]) && (0xEAu == pu8C[3]));
+    }
+  }
+  test__cli_free(&stCli);
+
+  /* 3) 超 1MB 帧声明 -> Close 1009 并断连 */
+  g_u16WsLastClose = 0u;
+  memcpy(pu8Pkt, s_acWsReq, sizeof(s_acWsReq) - 1u);
+  u32Off = (uint32)(sizeof(s_acWsReq) - 1u);
+  /* 手工构造 MASK=1、长度声明为 1MB + 1 (0x00100001) 的帧头（14 字节） */
+  pu8Pkt[u32Off++] = 0x82u;
+  pu8Pkt[u32Off++] = 0xFFu;
+  pu8Pkt[u32Off++] = 0x00u;
+  pu8Pkt[u32Off++] = 0x00u;
+  pu8Pkt[u32Off++] = 0x00u;
+  pu8Pkt[u32Off++] = 0x00u;
+  pu8Pkt[u32Off++] = 0x00u;
+  pu8Pkt[u32Off++] = 0x10u;
+  pu8Pkt[u32Off++] = 0x00u;
+  pu8Pkt[u32Off++] = 0x01u;
+  pu8Pkt[u32Off++] = 0x11u;
+  pu8Pkt[u32Off++] = 0x22u;
+  pu8Pkt[u32Off++] = 0x33u;
+  pu8Pkt[u32Off++] = 0x44u;
+  test__cli_run_once(TEST_HTTP_PORT_3, pu8Pkt, u32Off, 1, 0u, &stCli);
+  TEST_CHECK(1009u == g_u16WsLastClose);
+  {
+    const char *pcEnd =
+        (NULL != stCli.pu8Rx) ? strstr((const char *)stCli.pu8Rx, "\r\n\r\n") : NULL;
+    if (NULL != pcEnd)
+    {
+      const uint8 *pu8C = (const uint8 *)(pcEnd + 4u);
+      TEST_CHECK((0x88u == pu8C[0]) && (2u == pu8C[1]) && (0x03u == pu8C[2]) && (0xF1u == pu8C[3]));
+    }
+  }
+  test__cli_free(&stCli);
+  dm_free(pu8Pkt);
+
+  dm_link_fini();
+  (void)dm_run(dm_default_loop(), DM_RUN_DEFAULT);
+  TEST_CHECK(0u == test__mod_live_bytes());
+  return;
+}
+
+/* ---- TC-DM-010: SSE 流式与 2MB 背压 ---- */
+static dm_conn_id_t g_u64SseConnID = DM_CONN_ID_INVALID;
+static int g_iSseStarted = 0;
+
+static void test__sse_route_cb(dm_in const dm_http_req_st *pstReq, dm_io void *pvUser)
+{
+  (void)pvUser;
+  if (DM_OK == dm_http_sse_begin(pstReq->u64ConnID))
+  {
+    g_u64SseConnID = pstReq->u64ConnID;
+    g_iSseStarted = 1;
+    (void)dm_http_sse_send(pstReq->u64ConnID, "init", "ready");
+  }
+  return;
+}
+
+static void test__tc_dm_010_sse_backpressure(void)
+{
+  static const char s_acSseReq[] = "GET /sse/events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+  test__cli_buf_st stCli;
+  struct sockaddr_in stAddr;
+  char *pcChunk = NULL;
+  int iHitBusy = 0;
+  uint32 u32I = 0u;
+
+  TEST_CASE("TC-DM-010: SSE streaming & >2MB backpressure returns DM_BUSY");
+  TEST_CHECK(DM_OK == dm_link_init());
+  TEST_CHECK(DM_OK == dm_ext_http_register());
+  TEST_CHECK(DM_OK == dm_http_route("/sse", test__sse_route_cb, NULL));
+  TEST_CHECK(DM_OK == dm_link_listen(DM_LINK_PROTO_HTTP, "127.0.0.1", TEST_HTTP_PORT_4));
+
+  g_u64SseConnID = DM_CONN_ID_INVALID;
+  g_iSseStarted = 0;
+
+  memset(&stCli, 0, sizeof(stCli));
+  stCli.pu8Send = (uint8 *)s_acSseReq;
+  stCli.u32SendLen = (uint32)(sizeof(s_acSseReq) - 1u);
+  stCli.iWaitEof = 1;
+  (void)dm_ip4_addr("127.0.0.1", (int)TEST_HTTP_PORT_4, &stAddr);
+  (void)dm_tcp_init(dm_default_loop(), &stCli.stTcp);
+  stCli.stConn.data = &stCli;
+  (void)dm_tcp_connect(&stCli.stConn, &stCli.stTcp, (const struct sockaddr *)&stAddr,
+                       test__cli_on_connect);
+
+  /* 等待客户端收到 SSE 响应头与首条事件 */
+  while ((0 == stCli.iDone) &&
+         ((NULL == stCli.pu8Rx) || (NULL == strstr((const char *)stCli.pu8Rx, "data: ready"))))
+  {
+    (void)dm_run(dm_default_loop(), DM_RUN_ONCE);
+  }
+  TEST_CHECK(1 == g_iSseStarted);
+  TEST_CHECK((NULL != stCli.pu8Rx) &&
+             (NULL != strstr((const char *)stCli.pu8Rx, "text/event-stream")));
+  TEST_CHECK((NULL != stCli.pu8Rx) &&
+             (NULL != strstr((const char *)stCli.pu8Rx, "event: init\ndata: ready\n\n")));
+
+  /* 客户端暂停读取 TCP 缓冲，服务端持续灌入 > 2.5MB 直到触发 DM_BUSY */
+  (void)dm_read_stop((dm_stream_st *)&stCli.stTcp);
+  pcChunk = (char *)dm_malloc(16385u);
+  TEST_CHECK(NULL != pcChunk);
+  memset(pcChunk, 'X', 16384u);
+  pcChunk[16384] = '\0';
+
+  for (u32I = 0u; u32I < 400u; u32I++)
+  {
+    int iRc = dm_http_sse_send(g_u64SseConnID, "tick", pcChunk);
+    if (DM_BUSY == iRc)
+    {
+      iHitBusy = 1;
+      break;
+    }
+    TEST_CHECK(DM_OK == iRc);
+  }
+  TEST_CHECK(1 == iHitBusy);
+  dm_free(pcChunk);
+
+  test__cli_close(&stCli);
+  dm_link_fini();
+  (void)dm_run(dm_default_loop(), DM_RUN_DEFAULT);
+  test__cli_free(&stCli);
+  TEST_CHECK(0u == test__mod_live_bytes());
+  return;
+}
+
+/* ---- 红队审计回归：管线化 SSE/CLOSING、非 GET WS、空 Close、WS 关态拦截与敏感擦零探针 ---- */
+static uint32 g_u32CloseMidHits = 0u;
+static int g_iSendAfterCloseRc = DM_OK;
+static const uint8 *g_pu8SensProbePtr = NULL;
+static uint32 g_u32SensProbeLen = 0u;
+static int g_iSensWipedOk = 0;
+
+static void test__ws_close_mid_msg(dm_in dm_conn_id_t u64ConnID, dm_in bool_t bBinary,
+                                   dm_in const uint8 *pu8Data, dm_in uint32 u32Len,
+                                   dm_io void *pvUser)
+{
+  (void)bBinary;
+  (void)pu8Data;
+  (void)u32Len;
+  (void)pvUser;
+  g_u32CloseMidHits++;
+  (void)dm_link_close(u64ConnID);
+  g_iSendAfterCloseRc = dm_ws_send(u64ConnID, DM_FALSE, "nope", 4u);
+  return;
+}
+
+static void test__ws_sens_probe_msg(dm_in dm_conn_id_t u64ConnID, dm_in bool_t bBinary,
+                                    dm_in const uint8 *pu8Data, dm_in uint32 u32Len,
+                                    dm_io void *pvUser)
+{
+  (void)u64ConnID;
+  (void)bBinary;
+  (void)pvUser;
+  if (NULL == g_pu8SensProbePtr)
+  {
+    g_pu8SensProbePtr = pu8Data;
+    g_u32SensProbeLen = u32Len;
+    return;
+  }
+  if ((NULL != g_pu8SensProbePtr) && (g_u32SensProbeLen > 0u))
+  {
+    uint32 u32I = 0u;
+    int iAllZero = 1;
+    for (u32I = 0u; u32I < g_u32SensProbeLen; u32I++)
+    {
+      if (0u != g_pu8SensProbePtr[u32I])
+      {
+        iAllZero = 0;
+        break;
+      }
+    }
+    g_iSensWipedOk = iAllZero;
+  }
+  return;
+}
+
+static void test__tc_redteam_regressions(void)
+{
+  test__cli_buf_st stCli;
+  struct sockaddr_in stAddr;
+  uint8 *pu8Pkt = NULL;
+  uint32 u32Off = 0u;
+
+  TEST_CASE("RedTeam regressions: pipelined SSE/close, non-GET WS, empty Close, mid-close, wipe");
+  TEST_CHECK(DM_OK == dm_link_init());
+  TEST_CHECK(DM_OK == dm_ext_http_register());
+  TEST_CHECK(DM_OK == dm_http_route("/api", test__http_echo_cb, NULL));
+  TEST_CHECK(DM_OK == dm_http_route("/sse", test__sse_route_cb, NULL));
+  TEST_CHECK(DM_OK == dm_ws_route("/ws/closemid", test__ws_close_mid_msg, test__ws_on_close, NULL));
+  TEST_CHECK(DM_OK == dm_ws_route("/ws/sens", test__ws_sens_probe_msg, test__ws_on_close, NULL));
+  TEST_CHECK(DM_OK == dm_link_listen(DM_LINK_PROTO_HTTP, "127.0.0.1", TEST_HTTP_PORT_5));
+
+  /* 1) P0-4: 管线化 GET /sse/events + GET /api/ka 同包发送：SSE 不被劫持、后续请求不触发 */
+  g_u32KaHits = 0u;
+  g_u64SseConnID = DM_CONN_ID_INVALID;
+  g_iSseStarted = 0;
+  {
+    static const char s_acPipeSse[] = "GET /sse/events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+                                      "GET /api/ka HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+    memset(&stCli, 0, sizeof(stCli));
+    stCli.pu8Send = (uint8 *)s_acPipeSse;
+    stCli.u32SendLen = (uint32)(sizeof(s_acPipeSse) - 1u);
+    stCli.iWaitEof = 1;
+    (void)dm_ip4_addr("127.0.0.1", (int)TEST_HTTP_PORT_5, &stAddr);
+    (void)dm_tcp_init(dm_default_loop(), &stCli.stTcp);
+    stCli.stConn.data = &stCli;
+    (void)dm_tcp_connect(&stCli.stConn, &stCli.stTcp, (const struct sockaddr *)&stAddr,
+                         test__cli_on_connect);
+    while ((0 == stCli.iDone) &&
+           ((NULL == stCli.pu8Rx) || (NULL == strstr((const char *)stCli.pu8Rx, "data: ready"))))
+    {
+      (void)dm_run(dm_default_loop(), DM_RUN_ONCE);
+    }
+    TEST_CHECK(1 == g_iSseStarted);
+    TEST_CHECK(0u == g_u32KaHits);
+    TEST_CHECK(DM_OK == dm_http_sse_send(g_u64SseConnID, "after", "still-sse"));
+    while ((0 == stCli.iDone) &&
+           ((NULL == stCli.pu8Rx) || (NULL == strstr((const char *)stCli.pu8Rx, "still-sse"))))
+    {
+      (void)dm_run(dm_default_loop(), DM_RUN_ONCE);
+    }
+    TEST_CHECK((NULL != stCli.pu8Rx) && (NULL == strstr((const char *)stCli.pu8Rx, "400")));
+    test__cli_close(&stCli);
+    while (0 == stCli.iDone)
+    {
+      (void)dm_run(dm_default_loop(), DM_RUN_ONCE);
+    }
+    test__cli_free(&stCli);
+  }
+
+  /* 2) P0-4: 管线化 Connection: close 后跟第 2 请求不触发、不回 400 */
+  g_u32KaHits = 0u;
+  {
+    const char *pcPipeClose =
+        "GET /api/ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+        "GET /api/ka HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+    test__cli_run_once(TEST_HTTP_PORT_5, (const uint8 *)pcPipeClose, (uint32)strlen(pcPipeClose), 1,
+                       0u, &stCli);
+    TEST_CHECK(0u == g_u32KaHits);
+    TEST_CHECK((NULL != stCli.pu8Rx) && (NULL != strstr((const char *)stCli.pu8Rx, "pong")) &&
+               (NULL == strstr((const char *)stCli.pu8Rx, "400")));
+    test__cli_free(&stCli);
+  }
+
+  /* 3) P2-3: 非 GET 的 WebSocket 升级 -> 405 Method Not Allowed */
+  {
+    const char *pcPostWs = "POST /ws/sens HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n"
+                           "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                           "Sec-WebSocket-Version: 13\r\n\r\n";
+    test__cli_run_once(TEST_HTTP_PORT_5, (const uint8 *)pcPostWs, (uint32)strlen(pcPostWs), 1, 0u,
+                       &stCli);
+    TEST_CHECK((NULL != stCli.pu8Rx) && (NULL != strstr((const char *)stCli.pu8Rx, "405")));
+    test__cli_free(&stCli);
+  }
+
+  pu8Pkt = (uint8 *)dm_malloc(2048u);
+  TEST_CHECK(NULL != pu8Pkt);
+
+  /* 4) P1-4: WS 回调内 dm_link_close 立即阻断同包后续帧与写操作 */
+  {
+    static const char s_acWsCloseMid[] =
+        "GET /ws/closemid HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n"
+        "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        "Sec-WebSocket-Version: 13\r\n\r\n";
+    g_u32CloseMidHits = 0u;
+    g_iSendAfterCloseRc = DM_OK;
+    memcpy(pu8Pkt, s_acWsCloseMid, sizeof(s_acWsCloseMid) - 1u);
+    u32Off = (uint32)(sizeof(s_acWsCloseMid) - 1u);
+    u32Off += test__ws_build_client_frame(pu8Pkt + u32Off, 1u, 1u, 1u, (const uint8 *)"first", 5u);
+    u32Off += test__ws_build_client_frame(pu8Pkt + u32Off, 1u, 1u, 1u, (const uint8 *)"second", 6u);
+    test__cli_run_once(TEST_HTTP_PORT_5, pu8Pkt, u32Off, 1, 0u, &stCli);
+    TEST_CHECK(1u == g_u32CloseMidHits);
+    TEST_CHECK(DM_LINK_ERR_STATE == g_iSendAfterCloseRc);
+    test__cli_free(&stCli);
+  }
+
+  /* 5) P1-4 + P2-3: 敏感帧消费后立即擦零 pu8Rx 探针 + 空 Close 帧回空 Close(不发 1005) */
+  {
+    static const char s_acWsSens[] =
+        "GET /ws/sens HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n"
+        "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        "Sec-WebSocket-Version: 13\r\n\r\n";
+    g_pu8SensProbePtr = NULL;
+    g_u32SensProbeLen = 0u;
+    g_iSensWipedOk = 0;
+    g_u16WsLastClose = 0u;
+    memcpy(pu8Pkt, s_acWsSens, sizeof(s_acWsSens) - 1u);
+    u32Off = (uint32)(sizeof(s_acWsSens) - 1u);
+    u32Off += test__ws_build_client_frame(pu8Pkt + u32Off, 1u, 1u, 1u,
+                                          (const uint8 *)"TOPSECRET_WS_RX_PAYLOAD_12345678", 32u);
+    u32Off += test__ws_build_client_frame(pu8Pkt + u32Off, 1u, 1u, 1u, (const uint8 *)"probe", 5u);
+    u32Off += test__ws_build_client_frame(pu8Pkt + u32Off, 1u, 8u, 1u, NULL, 0u);
+    test__cli_run_once(TEST_HTTP_PORT_5, pu8Pkt, u32Off, 1, 0u, &stCli);
+    TEST_CHECK(1 == g_iSensWipedOk);
+    TEST_CHECK(1005u == g_u16WsLastClose);
+    {
+      const char *pcEnd =
+          (NULL != stCli.pu8Rx) ? strstr((const char *)stCli.pu8Rx, "\r\n\r\n") : NULL;
+      TEST_CHECK(NULL != pcEnd);
+      if (NULL != pcEnd)
+      {
+        const uint8 *pu8C = (const uint8 *)(pcEnd + 4u);
+        size_t uRem = stCli.u32RxLen - (size_t)(pu8C - stCli.pu8Rx);
+        /* 仅回 2 字节空 Close 帧 (0x88, 0x00)，严禁在线协议发送 1005 */
+        TEST_CHECK((2u == uRem) && (0x88u == pu8C[0]) && (0x00u == pu8C[1]));
+      }
+    }
+    test__cli_free(&stCli);
+  }
+
+  dm_free(pu8Pkt);
+  dm_link_fini();
+  (void)dm_run(dm_default_loop(), DM_RUN_DEFAULT);
+  TEST_CHECK(0u == test__mod_live_bytes());
+  return;
+}
+
+typedef struct test__stream_ctx
+{
+  dm_conn_id_t u64ConnID;
+  uint64 u64Bytes;
+  uint32 u32Chunks;
+  uint32 u32XorSum;
+  char acToken[64];
+} test__stream_ctx_st;
+
+static int test__stream_on_head(dm_in const dm_http_req_st *pstReq, dm_io void *pvUser,
+                                dm_out void **ppvStreamCtx)
+{
+  test__stream_ctx_st *pstCtx = (test__stream_ctx_st *)pvUser;
+  const char *pcTok = NULL;
+
+  if ((NULL == pstReq) || (NULL == pstCtx) || (NULL == ppvStreamCtx))
+  {
+    return DM_INVALID;
+  }
+  memset(pstCtx, 0, sizeof(*pstCtx));
+  pstCtx->u64ConnID = pstReq->u64ConnID;
+  pcTok = dm_http_req_header_get(pstReq, "x-custom-token");
+  if (NULL != pcTok)
+  {
+    (void)snprintf(pstCtx->acToken, sizeof(pstCtx->acToken), "%s", pcTok);
+  }
+  *ppvStreamCtx = pstCtx;
+  return DM_OK;
+}
+
+static int test__stream_on_chunk(dm_io void *pvStreamCtx, dm_in const uint8 *pu8Data,
+                                 dm_in uint32 u32Len)
+{
+  test__stream_ctx_st *pstCtx = (test__stream_ctx_st *)pvStreamCtx;
+  uint32 u32I = 0u;
+
+  if (NULL == pstCtx)
+  {
+    return DM_INVALID;
+  }
+  pstCtx->u64Bytes += (uint64)u32Len;
+  pstCtx->u32Chunks++;
+  for (u32I = 0u; u32I < u32Len; u32I++)
+  {
+    pstCtx->u32XorSum ^= (uint32)pu8Data[u32I];
+  }
+  return DM_OK;
+}
+
+static void test__stream_on_end(dm_io void *pvStreamCtx, dm_in int iRc)
+{
+  test__stream_ctx_st *pstCtx = (test__stream_ctx_st *)pvStreamCtx;
+  char acResp[128];
+
+  if (NULL == pstCtx)
+  {
+    return;
+  }
+  if (DM_OK == iRc)
+  {
+    int iN = snprintf(acResp, sizeof(acResp), "ok:%llu:%s", (unsigned long long)pstCtx->u64Bytes,
+                      pstCtx->acToken);
+    (void)dm_http_reply(pstCtx->u64ConnID, 200, "text/plain", acResp, (uint32)iN);
+  }
+  return;
+}
+
+static void test__tc_v350_stream_headers_and_bound_port(void)
+{
+  dm_http_opt_st stHttpOpt;
+  dm_http_stream_opt_st stStreamOpt;
+  test__stream_ctx_st stCtx;
+  test__cli_buf_st stCli;
+  uint16 u16Port = 0u;
+  uint8 *pu8Req = NULL;
+  size_t uBodyLen = 128u * 1024u;
+  size_t uHdrLen = 0u;
+  char acHdr[256];
+  const char *pcTagHttp = NULL;
+  const char *pcTagWs = NULL;
+
+  TEST_CASE("v3.5.0: bound_port(0), 2-param dm_http_stream_route, custom X- header lookup");
+  TEST_CHECK(DM_OK == dm_link_init());
+  TEST_CHECK(DM_OK == dm_ext_http_register());
+
+  pcTagHttp = dm_mem_tag_get_name(DM_MEM_TAG_EXT_2);
+  pcTagWs = dm_mem_tag_get_name(DM_MEM_TAG_EXT_3);
+  TEST_CHECK((NULL != pcTagHttp) && (0 == strcmp(pcTagHttp, "ext.http")));
+  TEST_CHECK((NULL != pcTagWs) && (0 == strcmp(pcTagWs, "ext.ws")));
+
+  /* 设置普通路由上限仅 4KB，验证流式路由 128KB > 4KB 正常通过，且 > 256KB 返回 413 */
+  memset(&stHttpOpt, 0, sizeof(stHttpOpt));
+  stHttpOpt.u32MaxBodyBytes = 4096u;
+  TEST_CHECK(DM_OK == dm_http_config_set(&stHttpOpt));
+
+  /* 参数校验 */
+  TEST_CHECK(DM_INVALID == dm_http_stream_route("/upload", NULL));
+  memset(&stStreamOpt, 0, sizeof(stStreamOpt));
+  stStreamOpt.u64MaxBodyBytes = 256u * 1024u;
+  stStreamOpt.pfOnHead = test__stream_on_head;
+  stStreamOpt.pfOnChunk = NULL;
+  stStreamOpt.pfOnEnd = test__stream_on_end;
+  stStreamOpt.pvUser = &stCtx;
+  TEST_CHECK(DM_INVALID == dm_http_stream_route("/upload", &stStreamOpt));
+
+  stStreamOpt.pfOnChunk = test__stream_on_chunk;
+  TEST_CHECK(DM_OK == dm_http_stream_route("/upload", &stStreamOpt));
+  TEST_CHECK(DM_EXISTS == dm_http_stream_route("/upload", &stStreamOpt));
+
+  /* 端口 0 自动分配 + dm_http_last_bound_port() 回读 */
+  TEST_CHECK(DM_OK == dm_link_listen(DM_LINK_PROTO_HTTP, "127.0.0.1", 0u));
+  u16Port = dm_http_last_bound_port();
+  TEST_CHECK(u16Port > 0u);
+
+  /* 1) 128KB 流式上传 + 大小写混合自定义头 X-Custom-Token */
+  uHdrLen = (size_t)snprintf(
+      acHdr, sizeof(acHdr),
+      "POST /upload/big HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Custom-Token: v350-tok\r\n"
+      "Content-Length: %zu\r\nConnection: close\r\n\r\n",
+      uBodyLen);
+  pu8Req = (uint8 *)dm_malloc(uHdrLen + uBodyLen);
+  TEST_CHECK(NULL != pu8Req);
+  if (NULL != pu8Req)
+  {
+    memcpy(pu8Req, acHdr, uHdrLen);
+    memset(pu8Req + uHdrLen, 'A', uBodyLen);
+    memset(&stCli, 0, sizeof(stCli));
+    test__cli_run_once(u16Port, pu8Req, (uint32)(uHdrLen + uBodyLen), 1, 0u, &stCli);
+    TEST_CHECK((NULL != stCli.pu8Rx) && (NULL != strstr((const char *)stCli.pu8Rx, "200 OK")));
+    TEST_CHECK((NULL != stCli.pu8Rx) &&
+               (NULL != strstr((const char *)stCli.pu8Rx, "ok:131072:v350-tok")));
+    TEST_CHECK(stCtx.u32Chunks >= 1u);
+    test__cli_free(&stCli);
+    dm_free(pu8Req);
+    pu8Req = NULL;
+  }
+
+  /* 2) 超过流式上限 (256KB) 的 Content-Length 立即返 413 */
+  {
+    const char *pcTooBig = "POST /upload/huge HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                           "Content-Length: 300000\r\nConnection: close\r\n\r\n";
+    memset(&stCli, 0, sizeof(stCli));
+    test__cli_run_once(u16Port, (const uint8 *)pcTooBig, (uint32)strlen(pcTooBig), 1, 0u, &stCli);
+    TEST_CHECK((NULL != stCli.pu8Rx) &&
+               (NULL != strstr((const char *)stCli.pu8Rx, "413 Payload Too Large")));
+    test__cli_free(&stCli);
+  }
+
+  (void)dm_http_config_set(NULL);
+  dm_link_fini();
+  (void)dm_run(dm_default_loop(), DM_RUN_DEFAULT);
+  TEST_CHECK(0u == test__mod_live_bytes());
+  return;
+}
+
+int main(void)
+{
+#if !defined(_WIN32)
+  (void)signal(SIGPIPE, SIG_IGN);
+#endif
+  dm_mem_tag_init();
+  test__tc_dm_007_keepalive_and_limits();
+  test__tc_dm_008_slowloris_and_dns_rebind();
+  test__tc_dm_009_ws_rfc6455();
+  test__tc_dm_010_sse_backpressure();
+  test__tc_redteam_regressions();
+  test__tc_v350_stream_headers_and_bound_port();
+
+  TEST_CHECK(0 == dm_loop_close(dm_default_loop()));
+  dm_mem_dump();
+  TEST_CHECK(0u == dm_mem_leaked_bytes());
+  TEST_CHECK(0u == dm_mem_bad_free_count());
+  printf("==== test_ext_http: %d passed, %d failed ====\n", g_iPass, g_iFail);
+  return (0 == g_iFail) ? 0 : 1;
+}

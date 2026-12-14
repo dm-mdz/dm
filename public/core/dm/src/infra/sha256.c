@@ -9,6 +9,7 @@
 
 #include <dm/sha256.h>
 #include <dm.h>
+#include <dm/mem.h>
 
 #include <fcntl.h>
 #include <string.h>
@@ -48,19 +49,6 @@ static inline void dm__sha256_be32_write(dm_out uint8 *pu8Dst, dm_in uint32 u32V
   pu8Dst[1] = (uint8)((u32Val >> 16u) & 0xFFu);
   pu8Dst[2] = (uint8)((u32Val >> 8u) & 0xFFu);
   pu8Dst[3] = (uint8)(u32Val & 0xFFu);
-  return;
-}
-
-/* 使用 volatile 显式逐字节擦零，防止编译器在 -O2/-O3 下死存储消除 */
-static void dm__sha256_zeroize(dm_out void *pvBuf, dm_in size_t uLen)
-{
-  volatile uint8 *pu8Cur = (volatile uint8 *)pvBuf;
-  size_t uIdx = 0u;
-
-  for (uIdx = 0u; uIdx < uLen; uIdx++)
-  {
-    pu8Cur[uIdx] = 0u;
-  }
   return;
 }
 
@@ -119,7 +107,7 @@ static void dm__sha256_transform(dm_io uint32 auState[8],
   auState[6] += uG;
   auState[7] += uH;
 
-  dm__sha256_zeroize(auW, sizeof(auW));
+  dm_mem_zeroize(auW, sizeof(auW));
   return;
 }
 
@@ -243,7 +231,7 @@ int dm_sha256_final(dm_io dm_sha256_ctx_t *pCtx, dm_out uint8 auDigest[DM_SHA256
     dm__sha256_be32_write(auDigest + ((size_t)uIdx * 4u), pCtx->auState[uIdx]);
   }
 
-  dm__sha256_zeroize(pCtx, sizeof(*pCtx));
+  dm_mem_zeroize(pCtx, sizeof(*pCtx));
   return DM_OK;
 }
 
@@ -261,7 +249,7 @@ int dm_sha256_buf(dm_in const void *pData, dm_in size_t uLen,
   iRc = dm_sha256_update(&stCtx, pData, uLen);
   if (DM_OK != iRc)
   {
-    dm__sha256_zeroize(&stCtx, sizeof(stCtx));
+    dm_mem_zeroize(&stCtx, sizeof(stCtx));
     return iRc;
   }
   return dm_sha256_final(&stCtx, auDigest);
@@ -322,9 +310,9 @@ int dm_sha256_file(dm_in const char *pcPath, dm_out uint8 auDigest[DM_SHA256_DIG
 
   if (DM_OK != iRc)
   {
-    dm__sha256_zeroize(&stCtx, sizeof(stCtx));
+    dm_mem_zeroize(&stCtx, sizeof(stCtx));
   }
-  dm__sha256_zeroize(au8Chunk, sizeof(au8Chunk));
+  dm_mem_zeroize(au8Chunk, sizeof(au8Chunk));
   return iRc;
 }
 

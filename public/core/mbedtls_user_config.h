@@ -15,6 +15,10 @@
 
 #undef MBEDTLS_SELF_TEST
 
+/* 启用只读 ROM AES 查找表，跳过 aes_gen_tables() 运行期懒初始化，
+ * 消除多线程并发首次 AES-GCM 加解密时写全局 round_constants/S-box 的数据竞争。 */
+#define MBEDTLS_AES_ROM_TABLES
+
 #ifndef _WIN32
 #define MBEDTLS_THREADING_C
 #define MBEDTLS_THREADING_PTHREAD

@@ -18,18 +18,24 @@ extern "C"
 #endif
 
 /* ---- 内置协议注册与收尾（由 src/link/proto/ 各协议文件实现） ---- */
+#ifdef DM_ENABLE_PROTO_TCP
 int dm__link_tcp_register(void);
+#endif
+#ifdef DM_ENABLE_PROTO_UDP
 int dm__link_udp_register(void);
 void dm__link_udp_fini(void);
 void dm__link_udp_idle_timeout_set(dm_in uint64 u64IdleMs);
+#endif
+#ifdef DM_ENABLE_PROTO_IPC
 int dm__link_ipc_register(void);
+void dm__link_ipc_fini(void);
+#endif
 #ifdef DM_ENABLE_TLS
 int dm__link_tls_register(void);
 void dm__link_tls_fini(void);
 #endif
 
 /* ---- 供协议插件上报错帧计数 ---- */
-void dm__link_wire_err_inc(void);
 
 /* ---- 供 dm.c / mod.c 使用的路由事务与排空原语 ---- */
 /* 开启路由切换事务：静态快照双 256 槽表，事务中仅允许写空槽或归属 u32OldOwner 的槽 */

@@ -9,7 +9,7 @@ A minimal, high-performance, cross-platform (macOS / Linux / Windows) C11 servic
 
 ```text
 public/                         CMake source root (build entry)
-  CMakeLists.txt                top-level build file (DM_ENABLE_TLS / DM_BUILD_PLUG / DM_BUILD_CMDDM)
+  CMakeLists.txt                top-level build file (8 DM_ENABLE_* core trim + 5 DM_EXT_* extensions + DM_BUILD_PLUG/CMDDM)
   core/
     mbedtls/                    vendored mbedTLS v3.6.8 submodule (unmodified; TLS 1.2/1.3 & mTLS)
     mbedtls_user_config.h       minimal mbedTLS user config (disables SELF_TEST, enables POSIX threading)
@@ -33,6 +33,12 @@ public/                         CMake source root (build entry)
         service/                framework common services: gather.c (0 <dm/link.h> dependency)
         link/                   protocol-agnostic core link.c + orthogonal proto plugins proto/{stream.h,tcp.c,udp.c,ipc.c,tls.c}
         scenario/               built-in system scene: sys_scene.c (ECHO / STAT / MEM / LOG / SHUTDOWN / MOD)
+  ext/                          optional extensions (all default OFF, 0 core dependency; gated by DM_EXT_HTTP/SQLITE/JSON/CRYPTO/PROC)
+    proto_http/                 HTTP/1.1 + WebSocket + SSE transport extension (vendored llhttp)
+    db_sqlite/                  SQLite WAL single-writer + migrations extension (vendored sqlite3)
+    json/                       JSON AST + RFC 6901 + sensitive zeroization (vendored yyjson)
+    crypto/                     CSPRNG + HKDF + AES-GCM + Ed25519/X25519 (vendored monocypher + mbedcrypto)
+    proc_ext/                   isolated process-tree runner + cross-platform PTY/ConPTY (plat/{posix,win}/ isolated)
   plug/                         external plugin deliverables (0 libdm dependency; gated by DM_BUILD_PLUG)
     dm_plug/
       include/plug.h            Tier A (libdm_plug): pure-libc zero-dep protocol engine for custom event loops
@@ -46,7 +52,7 @@ test/                           modular test suite (CTest auto-discovery)
   plug/                         dual-tier dm_plug tests (Tier A + Tier B 4 protocols, bg concurrency, notify & reverse REQ)
   mod/                          shared-libdm dynamic hot-load / in-flight draining reload / atomic rollback tests
   cmddm/                        real dual-process E2E (spawns dm_main + runs cmddm over TCP/UDP/IPC/mTLS, 0-disconnect reload & exit 75)
-  bld/                          22-rule static coding & 5-layer dependency gate (check_bld.py, 87 adversarial self-tests)
+  bld/                          22-rule static coding & 5-layer dependency gate (check_bld.py, 107 adversarial self-tests)
   dm-uvtest/                    selected libuv tests adapted to dm_*
 build.py                        single cross-platform build & verification entry (Python 3)
 CODING_STANDARD.md              C11 coding & 5-layer architecture standard
@@ -75,9 +81,12 @@ CODING_STANDARD.md              C11 coding & 5-layer architecture standard
 python3 build.py hooks                     # enable .githooks (build+lint+check gate stamp & waiver workflow)
 python3 build.py verify                    # full pipeline: 22 static gates -> Debug all (-Werror) -> clang-tidy -> CTest
 python3 build.py check                     # 22 static gates (formatting, C++20 header hygiene, 5-layer isolation)
-python3 test/bld/check_bld.py --self-test  # 87 adversarial gate self-tests
+python3 test/bld/check_bld.py --self-test  # 107 adversarial gate self-tests
 python3 build.py dmcmd release all && python3 build.py dmcmd test   # Release build & full CTest
-CMAKE_ARGS="-DDM_ENABLE_TLS=OFF" python3 build.py debug all         # build with TLS disabled
+# 8 core trim switches (all default ON): DM_ENABLE_PROTO_{TCP,UDP,IPC}, DM_ENABLE_TLS, DM_ENABLE_MOD, DM_ENABLE_SYS_SCENE, DM_ENABLE_GATHER, DM_ENABLE_FS_TOOLS
+CMAKE_ARGS="-DDM_ENABLE_TLS=OFF" python3 build.py debug all         # trim core modules as needed
+# 5 optional extension switches (all default OFF): DM_EXT_HTTP, DM_EXT_SQLITE, DM_EXT_JSON, DM_EXT_CRYPTO, DM_EXT_PROC
+CMAKE_ARGS="-DDM_EXT_HTTP=ON -DDM_EXT_SQLITE=ON -DDM_EXT_JSON=ON -DDM_EXT_CRYPTO=ON -DDM_EXT_PROC=ON" python3 build.py dmcmd debug all
 ```
 
 ### Dual-Process Try-Out (`dm_main` + `cmddm`)

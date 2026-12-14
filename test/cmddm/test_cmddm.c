@@ -155,14 +155,18 @@ int main(void)
   TEST_CHECK(NULL != strstr(acOut, "shutdown"));
 #else
   char acDir[256];
+#ifdef DM_ENABLE_PROTO_IPC
   char acIpc[320];
+#endif
   int iRc = 0;
   pid_t iChild = -1;
   int iWaitTry = 0;
   int iChildStatus = 0;
 
   (void)snprintf(acDir, sizeof(acDir), "/tmp/dm_cmddm_e2e_%d", (int)getpid());
+#ifdef DM_ENABLE_PROTO_IPC
   (void)snprintf(acIpc, sizeof(acIpc), "%s/dm.sock", acDir);
+#endif
   TEST_CHECK(0 == test__gen_certs(acDir));
 
   /* 1) 本地帮助无需联网 */
@@ -181,7 +185,9 @@ int main(void)
 
     (void)snprintf(acPort, sizeof(acPort), "%d", TEST_CMDDM_PORT);
     (void)setenv("DM_LISTEN_PORT", acPort, 1);
+#ifdef DM_ENABLE_PROTO_IPC
     (void)setenv("DM_IPC_PATH", acIpc, 1);
+#endif
 #ifdef DM_ENABLE_TLS
     {
       char acTlsPort[16];
@@ -258,16 +264,20 @@ int main(void)
   TEST_CHECK(2 == test__run_capture(acCmd, acOut, sizeof(acOut)));
 
   /* UDP 验证 */
+#ifdef DM_ENABLE_PROTO_UDP
   (void)snprintf(acCmd, sizeof(acCmd), "'%s' --proto udp --port %d echo udp_ok 2>&1", CMDDM_BIN,
                  TEST_CMDDM_PORT);
   TEST_CHECK(0 == test__run_capture(acCmd, acOut, sizeof(acOut)));
   TEST_CHECK(NULL != strstr(acOut, "udp_ok"));
+#endif
 
   /* IPC 验证 */
+#ifdef DM_ENABLE_PROTO_IPC
   (void)snprintf(acCmd, sizeof(acCmd), "'%s' --proto ipc --host '%s' echo ipc_ok 2>&1", CMDDM_BIN,
                  acIpc);
   TEST_CHECK(0 == test__run_capture(acCmd, acOut, sizeof(acOut)));
   TEST_CHECK(NULL != strstr(acOut, "ipc_ok"));
+#endif
 
   /* TLS + mTLS + 错证拒收验证 */
 #ifdef DM_ENABLE_TLS

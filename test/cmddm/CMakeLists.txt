@@ -7,6 +7,12 @@ target_compile_definitions(test_cmddm PRIVATE
   CMDDM_BIN="$<TARGET_FILE:cmddm>"
   DM_MOD_V1_PATH="$<TARGET_FILE:mod_demo_v1>"
   DM_MOD_V2_PATH="$<TARGET_FILE:mod_demo_v2>")
+if(DM_ENABLE_PROTO_UDP)
+  target_compile_definitions(test_cmddm PRIVATE DM_ENABLE_PROTO_UDP=1)
+endif()
+if(DM_ENABLE_PROTO_IPC)
+  target_compile_definitions(test_cmddm PRIVATE DM_ENABLE_PROTO_IPC=1)
+endif()
 if(DM_ENABLE_TLS)
   target_compile_definitions(test_cmddm PRIVATE DM_ENABLE_TLS=1)
 endif()

@@ -372,7 +372,7 @@ static void dm__tls_on_hs_timer(dm_in dm_timer_st *pstTimer)
       break;
     }
     DM_LOG_WARN("tls: handshake timeout, closing connection");
-    dm__link_wire_err_inc();
+    dm_link_wire_err_inc();
     {
       const dm_link_proto_up_st *pstUp = pstDue->pstUp;
       void *pvDialUser = pstDue->pvDialUser;
@@ -619,7 +619,7 @@ static void dm__tls_drain_plain(dm_io dm__tls_conn_st *pstConn)
       {
         if (DM_LINK_ERR_WIRE == iRc)
         {
-          dm__link_wire_err_inc();
+          dm_link_wire_err_inc();
         }
         dm__tls_close_conn_inner(pstConn, iRc);
         return;
@@ -640,7 +640,7 @@ static void dm__tls_drain_plain(dm_io dm__tls_conn_st *pstConn)
     }
     else
     {
-      dm__link_wire_err_inc();
+      dm_link_wire_err_inc();
       dm__tls_close_conn_inner(pstConn, DM_LINK_ERR_TLS);
     }
     return;
@@ -675,7 +675,7 @@ static void dm__tls_step_handshake(dm_io dm__tls_conn_st *pstConn)
     return;
   }
   DM_LOG_WARN("tls: handshake failed (mbedtls=-0x%04x)", (unsigned)(-iRet));
-  dm__link_wire_err_inc();
+  dm_link_wire_err_inc();
   {
     const dm_link_proto_up_st *pstUp = pstConn->pstUp;
     void *pvDialUser = pstConn->pvDialUser;
@@ -712,7 +712,7 @@ static void dm__tls_on_read(dm_in dm_stream_st *pstStream, dm_in ssize_t iNRead,
     {
       if (DM_LINK_ERR_WIRE == iRc)
       {
-        dm__link_wire_err_inc();
+        dm_link_wire_err_inc();
       }
       dm__tls_close_conn_inner(pstConn, iRc);
       return;

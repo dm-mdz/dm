@@ -88,7 +88,7 @@ flowchart TD
 | **红线 2：服务层隔离通信与场景** | `dm/service` 与 `src/service` 均禁止包含 `<dm/link.h>` / `<dm/link_tls.h>` / `<dm/mod.h>` 或 `scenario/`，不裸持外部连接句柄；1:N 扇出与 N:1 汇聚全收敛在服务层。 | `src/service/auth.c` 中 `#include <dm/link.h>` |
 | **红线 3：协议插件正交与场景平级隔离** | `link.c` 禁含 `proto/` 具体实现及 `dm/link_tls.h`；`proto/*.c` 之间禁互含（仅共用 `proto/stream.h`）；`dm/src/scenario/` 与 `src/scenario/` 仅允许含自身同名私有头，严禁平级互调或重导出 `dm_link_dispatch`。 | `src/scenario/login.c` 中 `#include "order.h"` 或 `proto/tcp.c` 中 `#include "udp.c"` |
 | **红线 4：`public/plug/` 全目录零 `libdm` 依赖** | `dm_plug`（方案 A）仅允许 libc + `dm/{type,frame}.h`；`plug_client.h` 与 `cmddm` 禁含 `dm.h`/`link.h`/`uv.h`/`mbedtls`；`plug_client.c` 仅允许独立内嵌 `uv`/`mbedtls`，全 `public/plug/` 严禁链接 `libdm`。 | `cmddm/src/cmd.c` 中 `#include <dm.h>` 或 `plug_client.h` 中 `#include <uv.h>` |
-| **红线 5：平台与第三方隔离** | OS 条件编译（`_WIN32`/`__APPLE__`/`__linux__`）仅允许出现在 `src/plat/` 与框架底层适配/基础设施；第三方子模块（`public/core/libuv/`、`public/core/mbedtls/`）严禁改动上游源码，`<mbedtls/*>` 仅单文件放行 `proto/tls.c` 与 `plug_client.c`。 | `src/scenario/x.c` 中 `#ifdef _WIN32` 或 `dm/include/dm/link_tls.h` 中 `#include <mbedtls/ssl.h>` |
+| **红线 5：平台与第三方隔离** | OS 条件编译（`_WIN32`/`__APPLE__`/`__linux__`）仅允许出现在 `src/plat/` 与框架底层适配/基础设施；第三方子模块（`public/core/libuv/`、`public/core/mbedtls/`）严禁改动上游源码，`<mbedtls/*>` 仅单文件放行 `proto/tls.c`、`plug_client.c` 与 `ext/crypto/src/crypto.c`。 | `src/scenario/x.c` 中 `#ifdef _WIN32` 或 `dm/include/dm/link_tls.h` 中 `#include <mbedtls/ssl.h>` |
 
 ---
 
@@ -297,7 +297,7 @@ if (NULL == pstEnt)
 | `T-BLD-11` | `public/`、`src/` 主代码 | 严禁混入测试文件、测试头或测试专用条件宏（如 `DM_TEST` / `UNIT_TEST`） |
 | `T-LOG-16` | `dm/`、`src/` | 禁止裸 `printf` / `puts` / `fprintf(stdout)`（日志走 `DM_LOG_*`，诊断/断言直写 `stderr`） |
 | `T-RULE-01` | `dm/`、`plug/`、`src/` | 单个手写 `.c` 文件 ≤ 2200 行 |
-| `T-RULE-02` | `src/` | 仅 `src/plat/` 允许出现 OS 平台宏（`_WIN32`/`__APPLE__`/`__linux__`） |
+| `T-RULE-02` | `src/`、`public/ext/*/src/` | 仅 `src/plat/` 与 `public/ext/*/src/plat/` 允许出现 OS 平台宏（`_WIN32`/`__APPLE__`/`__linux__`） |
 | `T-RULE-03` | `dm/`、`plug/`、`src/` | 禁用危险 C 字符串函数、禁用 `\| 0x20`、禁用裸 `+= snprintf` |
 | `T-RULE-04` | `src/` | 禁止直调系统 `malloc`/`calloc`/`realloc`/`strdup`/`free`（统一走 `dm_*`） |
 | `T-RULE-05` | `dm/`、`plug/`、`src/` | 单函数体 ≤ 150 行 |
@@ -308,7 +308,7 @@ if (NULL == pstEnt)
 | `T-RULE-10` | `dm/`、`plug/`、`src/` | 所有 `if` / `for` / `while` / `else` 控制语句必须带 `{}` |
 | `T-RULE-11` | `dm/include/`、`plug/`、`src/` 头文件 | 单个函数声明参数 ≤ 5 个（超参打包为 `const xxx_st *`） |
 | `T-RULE-12` | `dm/`、`plug/`、`src/` | 手写 `typedef` 后缀：`struct` `_st`（前向 `_t`/`_h`/`_st`）、`enum` `_et`、`union` `_ut`、函数指针 `_cb`/`_fn`/`_func` |
-| `T-LAYER-01` | 全仓五层源码与公共头 | 强制执行五层依赖矩阵、`link/proto/` 正交隔离、`public/plug/` 零 `libdm` 铁律、禁导出 `dm_link_dispatch` 与场景平级隔离（52 项对抗自测） |
+| `T-LAYER-01` | 全仓五层源码与公共头 | 强制执行五层依赖矩阵、`link/proto/` 正交隔离、`public/plug/` 零 `libdm` 铁律、禁导出 `dm_link_dispatch` 与场景平级隔离（107 项对抗自测，含 `public/ext/` 三向隔离与 `T-RULE-02` 正反拦截） |
 
 ### 一键验收命令（每次交付必跑）
 
@@ -316,7 +316,7 @@ if (NULL == pstEnt)
 # 0) 首选一条龙全检（顺序执行：check 22项 -> dmcmd debug all -> lint -> dmcmd test）
 python3 build.py verify
 
-# 1) 分步运行：22 项静态门禁 / 层级卡口 / 52 项对抗拦截自测
+# 1) 分步运行：22 项静态门禁 / 层级卡口 / 107 项对抗拦截自测
 python3 build.py check
 python3 test/bld/check_bld.py --layer
 python3 test/bld/check_bld.py --self-test

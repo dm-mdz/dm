@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: "Release tag name (e.g. v3.3.2)"
+        description: "Release tag name (e.g. v3.5.0)"
         required: true
         type: string
 
@@ -70,6 +70,9 @@ jobs:
       - name: Release build & full CTest (Linux/macOS)
         if: runner.os != 'Windows'
         run: |
+          if [ -f public/ext/CMakeLists.txt ]; then
+            export CMAKE_ARGS="-DDM_EXT_HTTP=ON -DDM_EXT_SQLITE=ON -DDM_EXT_JSON=ON -DDM_EXT_CRYPTO=ON -DDM_EXT_PROC=ON"
+          fi
           python3 build.py dmcmd release all
           python3 build.py dmcmd test
 
@@ -77,6 +80,9 @@ jobs:
         if: runner.os == 'Windows'
         shell: msys2 {0}
         run: |
+          if [ -f public/ext/CMakeLists.txt ]; then
+            export CMAKE_ARGS="-DDM_EXT_HTTP=ON -DDM_EXT_SQLITE=ON -DDM_EXT_JSON=ON -DDM_EXT_CRYPTO=ON -DDM_EXT_PROC=ON"
+          fi
           python3 build.py dmcmd release all
           python3 build.py dmcmd test
 

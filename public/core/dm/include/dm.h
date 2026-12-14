@@ -41,13 +41,6 @@ extern "C"
 #endif
 #endif
 
-// Assertion control
-typedef enum
-{
-  DMFW_ASSERT_DISABLED = 0, /* 关闭断言 */
-  DMFW_ASSERT_ENABLED = 1   /* 启用断言 */
-} dm_assert_status_et;
-
 /* DMFW_ASSERT:1=启用、0=关闭(默认启用,可用 -DDMFW_ASSERT=0 覆盖)。
  * 注意:必须是宏(0/1),不能用枚举常量——预处理器的 #if 不认枚举。 */
 #ifndef DMFW_ASSERT
@@ -77,7 +70,6 @@ typedef enum
 #endif
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
-#define ARRAY_END(a) ((a) + ARRAY_SIZE(a))
 
 /* clang-format off */
 /* 保持与 libuv/uvtest task.h 完全一致的空白 token，避免 -Wmacro-redefined 告警 */
@@ -153,6 +145,10 @@ static inline const char *dm_errno_str(dm_in int err)
     DM_ERRNO_MAP(XX)
 #undef XX
   default:
+    if ((err <= DM_ERR_EXT_BASE) && (err >= DM_ERR_EXT_MIN))
+    {
+      return "extension error";
+    }
     return dm_strerror(err);
   }
 }
@@ -172,16 +168,6 @@ typedef struct dm_link_handler
   dm_link_after_cb pfAfter;
 } dm_link_handler_st;
 
-/* ==========================================================================
- * dm —— linkID 声明位置
- * 对应位置在link.h,dm_linkid_et
- * DM_LINKID_会自动拼接前缀，使用 DM_LINKID_XXX 直接使用即可
- * ========================================================================== */
-
-#define DM_LINKID_MAP(XX)                                                                          \
-  XX(FIRST, "first linkID")                                                                        \
-  XX(MAX, "max linkID")
-
 /* ===================================================================== */
 /* dm —— 自有 API(不属于 libuv 适配部分)                                 */
 /* ===================================================================== */
@@ -189,7 +175,7 @@ typedef struct dm_link_handler
 /* dm 库版本号,打包成整数(major<<16 | minor<<8 | patch)。 */
 DM_API unsigned int dm_version(void);
 
-/* dm 库版本字符串,例如 "0.1.0-dev"。 */
+/* dm 库版本字符串,例如 "3.5.0"。 */
 DM_API const char *dm_version_string(void);
 
 /* dm 库版本号(与 dm_version 相同的打包整数)。 */
@@ -203,6 +189,25 @@ DM_API int dm_hello(void);
  * 由应用侧 main() 直接转调,应用自己不持有 loop 与 link。
  */
 DM_API int dm_main(dm_in int argc, dm_in char **argv);
+
+/**
+ * @brief 获取跨平台 UTF-8 编码的命令行参数副本（消除 Windows ANSI argv 中文乱码）。
+ *        - Windows：忽略 ANSI ppcArgv，调用 GetCommandLineW + CommandLineToArgvW 并按
+ *          CP_UTF8 + WC_ERR_INVALID_CHARS 转换全部实参；
+ *        - POSIX（macOS / Linux）：按字节深拷贝 ppcArgv[0..iArgc-1]，保证三端所有权完全一致。
+ *        输出数组长度为 (*piOutArgc + 1)，末尾保证置 NULL；全部内存经 DM SLUB
+ *        （DM_MEM_TAG_INFRA_OS）分配，调用方必须成对调用 dm_os_argv_free(*piOutArgc, *pppcOutArgv)
+ *        释放。线程约束：可在任意线程调用（纯栈 + SLUB 线程安全），推荐在 main() 入口调用一次。
+ * @return DM_SUCCESS 成功；DM_INVALID 参数非法或含非法 UTF-16 代理项；DM_ALLOC 内存不足；
+ *         DM_IO 获取 Windows 命令行失败。
+ */
+DM_API int dm_os_argv_utf8(dm_in int iArgc, dm_in char **ppcArgv, dm_out int *piOutArgc,
+                           dm_out char ***pppcOutArgv);
+
+/**
+ * @brief 释放 dm_os_argv_utf8() 分配的参数数组及全部字符串（ppcArgv == NULL 时安全空操作）。
+ */
+DM_API void dm_os_argv_free(dm_in int iArgc, dm_io char **ppcArgv);
 
 /*
  * uv_loop_configure 是 libuv 唯一变参函数,C 无法前向 `...`,
@@ -238,6 +243,18 @@ DM_API int dm_get_listen_port(void);
  * link_proto 在 init 时取一次地址,之后再改就晚了。进程自己选端口时用它。 */
 DM_API void dm_set_listen_port(dm_in uint16 u16Port);
 
+/* 绑定当前线程为 DM 主事件循环线程（TSan 安全原子状态机，dm_main() 自动调用，支持单测重设） */
+DM_API void dm_set_loop_thread(void);
+
+/* 标记当前是否处于初始化阶段（DM_TRUE=允许启动期一次性同步操作，DM_FALSE=运行期禁用阻塞调用） */
+DM_API void dm_set_init_phase(dm_in bool_t bInInit);
+
+/* 查询当前调用线程是否为已绑定的主事件循环线程（未绑定时返回 DM_FALSE） */
+DM_API bool_t dm_in_loop(void);
+
+/* 查询当前是否处于初始化阶段（供外部模块做启动期/运行期契约校验） */
+DM_API bool_t dm_in_init(void);
+
 /* ==========================================================================
  * 业务内存标签 ID(固定 ID,供 dm_malloc_tag / DM_MEM_ALLOC_TAG 使用)。
  * 说明:
@@ -271,6 +288,7 @@ DM_API void dm_set_listen_port(dm_in uint16 u16Port);
 /* 预留:200~299  infra 基础层 */
 #define DM_MEM_TAG_INFRA_HASH 200  /* 哈希表(桶与节点) */
 #define DM_MEM_TAG_INFRA_FLOCK 201 /* 跨进程文件锁句柄 dm_flock */
+#define DM_MEM_TAG_INFRA_OS 202    /* 跨平台 OS 辅助（如 UTF-8 命令行参数副本） */
 /* 预留:300~399  service 层(DM 通用服务层,按需分配 tag) */
 #define DM_MEM_TAG_SERVICE_GATHER 300 /* 通用 N:1 汇聚服务 dm_gather */
 #define DM_MEM_TAG_MOD 301            /* 动态业务模块热加载管理 dm_mod */

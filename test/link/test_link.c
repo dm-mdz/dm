@@ -9,6 +9,9 @@
 #include <dm.h>
 #include <dm/frame.h>
 #include <dm/link.h>
+#ifdef DM_ENABLE_PROTO_IPC
+#include <dm/link_ipc.h>
+#endif
 #ifdef DM_ENABLE_TLS
 #include <dm/link_tls.h>
 #endif
@@ -24,10 +27,15 @@
 #include <string.h>
 #if !defined(_WIN32)
 #include <signal.h>
+#ifdef DM_ENABLE_PROTO_IPC
+#include <sys/stat.h>
+#endif
 #endif
 
+#ifdef DM_ENABLE_SYS_SCENE
 typedef void (*dm__sys_shutdown_cb)(dm_in int iExitCode, dm_in uint32 u32DrainMs);
 extern int dm__sys_scene_init(dm_in dm__sys_shutdown_cb pfOnShutdown);
+#endif
 
 /* ============================ 迷你断言 ============================ */
 static int g_iPass = 0;
@@ -56,6 +64,8 @@ static int g_iFail = 0;
 #define TEST_PORT_SYS 17426u
 
 /* ============================ 公共安全停止定时器 ============================ */
+#if defined(DM_ENABLE_PROTO_TCP) || defined(DM_ENABLE_PROTO_UDP) ||                                \
+    defined(DM_ENABLE_PROTO_IPC) || defined(DM_ENABLE_TLS)
 static dm_timer_st g_stWatchdog;
 static int g_iTimedOut = 0;
 
@@ -88,6 +98,7 @@ static void test__watchdog_stop(void)
   }
   return;
 }
+#endif
 
 /* ============================ 1. 16B 复用帧头 ============================ */
 static void test_frame_header(void)
@@ -145,7 +156,10 @@ static void test_frame_header(void)
   TEST_CHECK((0x2001u == stOut.u.stNotify.u16TopicID) && (9u == stOut.u.stNotify.u16SubID) &&
              (777u == stOut.u.stNotify.u32Seq));
 
-  /* 严格拒收：任何非零 flag（ENCRYPT / COMPRESS / 未知 bit）、非法 ver、非法 hlen、非法 type */
+  /* 放行 DM_FRAME_F_SENSITIVE(0x04)，严格拒收 ENCRYPT / COMPRESS / 未知 bit / 非法 ver/hlen/type */
+  au8[3] = (uint8)((DM_FRAME_T_REQ << 5u) | DM_FRAME_F_SENSITIVE);
+  TEST_CHECK(0 == dm_frame_get(au8, &stOut));
+  TEST_CHECK(DM_FRAME_F_SENSITIVE == stOut.u8Flag);
   au8[3] = (uint8)((DM_FRAME_T_REQ << 5u) | DM_FRAME_F_ENCRYPT);
   TEST_CHECK(-1 == dm_frame_get(au8, &stOut));
   au8[3] = (uint8)((DM_FRAME_T_REQ << 5u) | DM_FRAME_F_COMPRESS);
@@ -215,8 +229,33 @@ static void test_route_tx_and_owner(void)
   return;
 }
 
+static void test_pruned_proto_unreg(void)
+{
+  TEST_CASE("pruned protocols: disabled built-in transports return DM_LINK_ERR_PROTO_UNREG");
+  TEST_CHECK(DM_SUCCESS == dm_link_init());
+#ifndef DM_ENABLE_PROTO_TCP
+  TEST_CHECK(DM_LINK_ERR_PROTO_UNREG ==
+             dm_link_listen(DM_LINK_PROTO_TCP, "127.0.0.1", TEST_PORT_TCP));
+#endif
+#ifndef DM_ENABLE_PROTO_UDP
+  TEST_CHECK(DM_LINK_ERR_PROTO_UNREG ==
+             dm_link_listen(DM_LINK_PROTO_UDP, "127.0.0.1", TEST_PORT_UDP));
+#endif
+#ifndef DM_ENABLE_PROTO_IPC
+  TEST_CHECK(DM_LINK_ERR_PROTO_UNREG == dm_link_listen(DM_LINK_PROTO_IPC, "dm_unreg.sock", 0u));
+#endif
+#ifndef DM_ENABLE_TLS
+  TEST_CHECK(DM_LINK_ERR_PROTO_UNREG ==
+             dm_link_listen(DM_LINK_PROTO_TLS, "127.0.0.1", TEST_PORT_TLS));
+#endif
+  dm_link_fini();
+  (void)dm_run(dm_default_loop(), DM_RUN_DEFAULT);
+  return;
+}
+
 /* ============================ 3. TCP DM↔DM 全双工 + work/after + hlen>4 + 坏 flag
  * ============================ */
+#ifdef DM_ENABLE_PROTO_TCP
 typedef struct test_bidir_ctx
 {
   dm_conn_id_t u64SrvConn;
@@ -520,11 +559,12 @@ static void test_tcp_e2e_bidir_and_hlen_ext(void)
   TEST_CHECK(stStats.u64WireErrs >= 1u);
   return;
 }
+#endif /* DM_ENABLE_PROTO_TCP */
 
 /* ============================ 4. IPC + TCP + UDP 跨协议 1:N 广播 ============================ */
+#if defined(DM_ENABLE_PROTO_TCP) && defined(DM_ENABLE_PROTO_UDP) && defined(DM_ENABLE_PROTO_IPC)
 static int g_iPubSubCount = 0;
 static int g_iPubRecvCount = 0;
-static dm_conn_id_t g_u64UdpCliConn = DM_CONN_ID_INVALID;
 static int g_iPubReadyConns = 0;
 
 static int test__pub_on_notify(dm_in void *pvArg)
@@ -622,9 +662,12 @@ static void test_ipc_and_cross_proto_publish(void)
              (3 == g_iPubRecvCount));
   return;
 }
+#endif /* TCP && UDP && IPC */
 
 /* ============================ 5. UDP 上限 / 空闲老化 / pfStopEp 清理 ============================
  */
+#ifdef DM_ENABLE_PROTO_UDP
+static dm_conn_id_t g_u64UdpCliConn = DM_CONN_ID_INVALID;
 static int g_iUdpAgedClosed = 0;
 static int g_iUdpRespOk = 0;
 
@@ -699,6 +742,7 @@ static void test_udp_limits_and_aging(void)
   TEST_CHECK((0 == g_iTimedOut) && (1 == g_iUdpRespOk) && (1 == g_iUdpAgedClosed));
   return;
 }
+#endif /* DM_ENABLE_PROTO_UDP */
 
 /* ============================ 6. TLS + mTLS + 错证拒收 + 证书热更新 ============================
  */
@@ -992,6 +1036,8 @@ static void test_tls_mtls_and_hot_reload(void)
 #endif /* DM_ENABLE_TLS */
 
 /* ============================ 7. 内置系统场景 sys_scene ============================ */
+#ifdef DM_ENABLE_SYS_SCENE
+#if defined(DM_ENABLE_PROTO_TCP) || defined(DM_ENABLE_PROTO_IPC)
 static int g_iSysEchoOk = 0;
 static int g_iSysStatOk = 0;
 static int g_iSysMemOk = 0;
@@ -1002,7 +1048,11 @@ static dm_conn_id_t g_u64SysCli = DM_CONN_ID_INVALID;
 static void test__sys_on_mod_resp(dm_in const dm_link_resp_st *pstResp, dm_io void *pvUser)
 {
   (void)pvUser;
+#ifdef DM_ENABLE_MOD
   if (DM_SUCCESS == pstResp->i32Status)
+#else
+  if (DM_UNSUPPORTED == pstResp->i32Status)
+#endif
   {
     g_iSysModUnsup = 1;
   }
@@ -1147,6 +1197,9 @@ static void test__sys_on_conn(dm_in dm_link_conn_ev_et eEv, dm_in dm_conn_id_t u
 static void test_sys_scene_e2e(void)
 {
   static int s_iMark = 1;
+#if !defined(DM_ENABLE_PROTO_TCP) && defined(DM_ENABLE_PROTO_IPC)
+  char acSock[320] = {0};
+#endif
 
   TEST_CASE("sys_scene: pure TLV ECHO / STAT / MEM / LOG / MOD(LIST)");
   g_iSysEchoOk = 0;
@@ -1159,8 +1212,23 @@ static void test_sys_scene_e2e(void)
   TEST_CHECK(DM_SUCCESS == dm_link_init());
   TEST_CHECK(DM_SUCCESS == dm__sys_scene_init(NULL));
   dm_link_conn_cb_set(test__sys_on_conn, NULL);
+#ifdef DM_ENABLE_PROTO_TCP
   TEST_CHECK(DM_SUCCESS == dm_link_listen(DM_LINK_PROTO_TCP, "127.0.0.1", TEST_PORT_SYS));
   TEST_CHECK(DM_SUCCESS == dm_link_dial(DM_LINK_PROTO_TCP, "127.0.0.1", TEST_PORT_SYS, &s_iMark));
+#else
+#if defined(_WIN32)
+  (void)snprintf(acSock, sizeof(acSock), "\\\\.\\pipe\\dm_test_sys_%d", (int)dm_os_getpid());
+#else
+  {
+    char acTmp[256] = {0};
+    size_t uTmpLen = sizeof(acTmp);
+    TEST_CHECK(0 == dm_os_tmpdir(acTmp, &uTmpLen));
+    (void)snprintf(acSock, sizeof(acSock), "%s/dm_test_sys_%d.sock", acTmp, (int)dm_os_getpid());
+  }
+#endif
+  TEST_CHECK(DM_SUCCESS == dm_link_listen(DM_LINK_PROTO_IPC, acSock, 0u));
+  TEST_CHECK(DM_SUCCESS == dm_link_dial(DM_LINK_PROTO_IPC, acSock, 0u, &s_iMark));
+#endif
 
   test__watchdog_start(4000u);
   (void)dm_run(dm_default_loop(), DM_RUN_DEFAULT);
@@ -1168,7 +1236,20 @@ static void test_sys_scene_e2e(void)
              (1 == g_iSysMemOk) && (1 == g_iSysLogOk) && (1 == g_iSysModUnsup));
   return;
 }
+#else
+static void test_sys_scene_e2e(void)
+{
+  TEST_CASE("sys_scene: register init/fini without TCP/IPC transport");
+  TEST_CHECK(DM_SUCCESS == dm_link_init());
+  TEST_CHECK(DM_SUCCESS == dm__sys_scene_init(NULL));
+  dm_link_fini();
+  (void)dm_run(dm_default_loop(), DM_RUN_DEFAULT);
+  return;
+}
+#endif /* DM_ENABLE_PROTO_TCP || DM_ENABLE_PROTO_IPC */
+#endif /* DM_ENABLE_SYS_SCENE */
 
+#ifdef DM_ENABLE_PROTO_UDP
 static int g_iUdpSyncCloseOpen = 0;
 static int g_iUdpSyncCloseClosed = 0;
 static dm_conn_id_t g_u64UdpSyncCli = DM_CONN_ID_INVALID;
@@ -1200,31 +1281,37 @@ static void test__udp_sync_close_on_conn(dm_in dm_link_conn_ev_et eEv, dm_in dm_
   }
   return;
 }
+#endif
 
+#if defined(DM_ENABLE_PROTO_UDP) || defined(DM_ENABLE_TLS)
 static void test_audit_regressions(void)
 {
-  static int s_iCliMark = 1;
-  dm_link_stats_st stStats;
-
   TEST_CASE("audit P0-1/P1-2/P2-4: UDP EV_OPEN sync close + TLS fail-closed & SNI limit");
-  g_iUdpSyncCloseOpen = 0;
-  g_iUdpSyncCloseClosed = 0;
-  g_u64UdpSyncCli = DM_CONN_ID_INVALID;
-  TEST_CHECK(DM_SUCCESS == dm_link_init());
-  dm_link_conn_cb_set(test__udp_sync_close_on_conn, NULL);
-  TEST_CHECK(DM_SUCCESS == dm_link_listen(DM_LINK_PROTO_UDP, "127.0.0.1", 17655u));
-  TEST_CHECK(DM_SUCCESS == dm_link_dial(DM_LINK_PROTO_UDP, "127.0.0.1", 17655u, &s_iCliMark));
-  TEST_CHECK(DM_CONN_ID_INVALID != g_u64UdpSyncCli);
-  TEST_CHECK(DM_SUCCESS == dm_link_notify(g_u64UdpSyncCli, 0x3333u, "hi", 2u));
+#ifdef DM_ENABLE_PROTO_UDP
+  {
+    static int s_iCliMark = 1;
+    dm_link_stats_st stStats;
 
-  test__watchdog_start(2000u);
-  (void)dm_run(dm_default_loop(), DM_RUN_DEFAULT);
-  TEST_CHECK((0 == g_iTimedOut) && (1 == g_iUdpSyncCloseOpen) && (1 == g_iUdpSyncCloseClosed));
-  memset(&stStats, 0, sizeof(stStats));
-  dm_link_stats_get(&stStats);
-  TEST_CHECK(1u == stStats.u64ConnsCur);
-  dm_link_fini();
-  (void)dm_run(dm_default_loop(), DM_RUN_DEFAULT);
+    g_iUdpSyncCloseOpen = 0;
+    g_iUdpSyncCloseClosed = 0;
+    g_u64UdpSyncCli = DM_CONN_ID_INVALID;
+    TEST_CHECK(DM_SUCCESS == dm_link_init());
+    dm_link_conn_cb_set(test__udp_sync_close_on_conn, NULL);
+    TEST_CHECK(DM_SUCCESS == dm_link_listen(DM_LINK_PROTO_UDP, "127.0.0.1", 17655u));
+    TEST_CHECK(DM_SUCCESS == dm_link_dial(DM_LINK_PROTO_UDP, "127.0.0.1", 17655u, &s_iCliMark));
+    TEST_CHECK(DM_CONN_ID_INVALID != g_u64UdpSyncCli);
+    TEST_CHECK(DM_SUCCESS == dm_link_notify(g_u64UdpSyncCli, 0x3333u, "hi", 2u));
+
+    test__watchdog_start(2000u);
+    (void)dm_run(dm_default_loop(), DM_RUN_DEFAULT);
+    TEST_CHECK((0 == g_iTimedOut) && (1 == g_iUdpSyncCloseOpen) && (1 == g_iUdpSyncCloseClosed));
+    memset(&stStats, 0, sizeof(stStats));
+    dm_link_stats_get(&stStats);
+    TEST_CHECK(1u == stStats.u64ConnsCur);
+    dm_link_fini();
+    (void)dm_run(dm_default_loop(), DM_RUN_DEFAULT);
+  }
+#endif
 
 #ifdef DM_ENABLE_TLS
   {
@@ -1245,6 +1332,174 @@ static void test_audit_regressions(void)
 #endif
   return;
 }
+#endif
+
+/* ============================ 8. IPC ACL 配置校验与 AppContainer 端到端
+ * ============================
+ */
+#ifdef DM_ENABLE_PROTO_IPC
+static int g_iIpcAclRespOk = 0;
+
+static int test__ipc_acl_on_req(dm_in void *pvArg)
+{
+  dm_link_msg_st *pstMsg = (dm_link_msg_st *)pvArg;
+  if ((8u == pstMsg->u32Len) && (0 == memcmp(pstMsg->pu8Data, "acl_ping", 8u)))
+  {
+    return dm_link_response(pstMsg->u64ConnID, pstMsg->u32Seq, DM_SUCCESS, "acl_pong", 8u);
+  }
+  return dm_link_response(pstMsg->u64ConnID, pstMsg->u32Seq, DM_INVALID, NULL, 0u);
+}
+
+static void test__ipc_acl_on_resp(dm_in const dm_link_resp_st *pstResp, dm_io void *pvUser)
+{
+  (void)pvUser;
+  if ((DM_SUCCESS == pstResp->i32Status) && (8u == pstResp->u32Len) &&
+      (0 == memcmp(pstResp->pu8Data, "acl_pong", 8u)))
+  {
+    g_iIpcAclRespOk = 1;
+  }
+  test__watchdog_stop();
+  dm_link_fini();
+  return;
+}
+
+static void test__ipc_acl_on_conn(dm_in dm_link_conn_ev_et eEv, dm_in dm_conn_id_t u64ConnID,
+                                  dm_in int iErr, dm_io void *pvUser)
+{
+  (void)iErr;
+  (void)pvUser;
+  if ((DM_LINK_EV_OPEN == eEv) && (NULL != dm_link_conn_user_get(u64ConnID)))
+  {
+    dm_link_req_opt_st stOpt;
+    memset(&stOpt, 0, sizeof(stOpt));
+    stOpt.u64ConnID = u64ConnID;
+    stOpt.u16OpID = 0x4501u;
+    stOpt.pvData = "acl_ping";
+    stOpt.u32Len = 8u;
+    stOpt.pfOnResp = test__ipc_acl_on_resp;
+    (void)dm_link_request(&stOpt);
+  }
+  return;
+}
+
+static void test_link_ipc_acl_and_roundtrip(void)
+{
+  static int s_iMark = 1;
+  dm_link_ipc_opts_st stOpt;
+  dm_link_ipc_opts_st stGot;
+  char acSock[320] = {0};
+
+  TEST_CASE("IPC(3) ACL: link_ipc_config_set validation + POSIX 0600 / Win AppContainer E2E");
+
+  /* 1) 默认值与非法入参校验（未配置前诚实反映既有 dm_pipe_bind 语义：OWNER_ONLY + bRejectRemote=0）
+   */
+  memset(&stGot, 0xAA, sizeof(stGot));
+  TEST_CHECK(DM_SUCCESS == dm_link_ipc_config_get(&stGot));
+  TEST_CHECK((DM_IPC_ACL_OWNER_ONLY == stGot.eAcl) && (0600u == stGot.u32UnixMode) &&
+             (0u == stGot.bRejectRemote));
+
+  TEST_CHECK(DM_INVALID == dm_link_ipc_config_set(NULL));
+  TEST_CHECK(DM_INVALID == dm_link_ipc_config_get(NULL));
+
+  memset(&stOpt, 0, sizeof(stOpt));
+  stOpt.eAcl = (dm_ipc_acl_et)99;
+  TEST_CHECK(DM_INVALID == dm_link_ipc_config_set(&stOpt));
+
+  memset(&stOpt, 0, sizeof(stOpt));
+  stOpt.eAcl = DM_IPC_ACL_OWNER_ONLY;
+  stOpt.bRejectRemote = 2u;
+  TEST_CHECK(DM_INVALID == dm_link_ipc_config_set(&stOpt));
+
+  memset(&stOpt, 0, sizeof(stOpt));
+  stOpt.eAcl = DM_IPC_ACL_OWNER_ONLY;
+  stOpt.au8Pad[1] = 1u;
+  TEST_CHECK(DM_INVALID == dm_link_ipc_config_set(&stOpt));
+
+  memset(&stOpt, 0, sizeof(stOpt));
+  stOpt.eAcl = DM_IPC_ACL_OWNER_ONLY;
+  stOpt.u32UnixMode = 0777u;
+  TEST_CHECK(DM_INVALID == dm_link_ipc_config_set(&stOpt));
+
+  memset(&stOpt, 0, sizeof(stOpt));
+  stOpt.eAcl = DM_IPC_ACL_APPCONTAINER;
+  stOpt.u32UnixMode = 0660u; /* AppContainer 在 Unix 端禁止放宽到 0660 */
+  TEST_CHECK(DM_INVALID == dm_link_ipc_config_set(&stOpt));
+
+  /* 2) 合法 OWNER_ONLY（默认 0 -> 0600 与 0660） */
+  memset(&stOpt, 0, sizeof(stOpt));
+  stOpt.eAcl = DM_IPC_ACL_OWNER_ONLY;
+  stOpt.u32UnixMode = 0660u;
+  stOpt.bRejectRemote = 0u;
+  TEST_CHECK(DM_SUCCESS == dm_link_ipc_config_set(&stOpt));
+  TEST_CHECK(DM_SUCCESS == dm_link_ipc_config_get(&stGot));
+  TEST_CHECK((DM_IPC_ACL_OWNER_ONLY == stGot.eAcl) && (0660u == stGot.u32UnixMode) &&
+             (0u == stGot.bRejectRemote));
+
+  /* 3) 合法 APPCONTAINER（强制 bRejectRemote=1 与 Unix 0600）+ 端到端收发 */
+#if defined(_WIN32)
+  (void)snprintf(acSock, sizeof(acSock), "\\\\.\\pipe\\dm_test_ipc_acl_%d", (int)dm_os_getpid());
+#else
+  {
+    char acTmp[256] = {0};
+    size_t uTmpLen = sizeof(acTmp);
+    TEST_CHECK(0 == dm_os_tmpdir(acTmp, &uTmpLen));
+    (void)snprintf(acSock, sizeof(acSock), "%s/dm_test_ipc_acl_%d.sock", acTmp,
+                   (int)dm_os_getpid());
+  }
+#endif
+
+  g_iIpcAclRespOk = 0;
+  TEST_CHECK(DM_SUCCESS == dm_link_init());
+  dm_link_conn_cb_set(test__ipc_acl_on_conn, NULL);
+  TEST_CHECK(DM_SUCCESS == dm_link_request_register(0x4501u, test__ipc_acl_on_req, NULL, NULL));
+
+  memset(&stOpt, 0, sizeof(stOpt));
+  stOpt.eAcl = DM_IPC_ACL_APPCONTAINER;
+  stOpt.u32UnixMode = 0u;
+  stOpt.bRejectRemote = 0u;
+  TEST_CHECK(DM_SUCCESS == dm_link_ipc_config_set(&stOpt));
+  TEST_CHECK(DM_SUCCESS == dm_link_ipc_config_get(&stGot));
+  TEST_CHECK((DM_IPC_ACL_APPCONTAINER == stGot.eAcl) && (0600u == stGot.u32UnixMode) &&
+             (1u == stGot.bRejectRemote));
+
+  TEST_CHECK(DM_SUCCESS == dm_link_listen(DM_LINK_PROTO_IPC, acSock, 0u));
+#if !defined(_WIN32)
+  {
+    struct stat stStat;
+    memset(&stStat, 0, sizeof(stStat));
+    TEST_CHECK(0 == lstat(acSock, &stStat));
+    TEST_CHECK(S_ISSOCK(stStat.st_mode));
+    TEST_CHECK(0600u == ((unsigned int)stStat.st_mode & 0777u));
+  }
+#endif
+  TEST_CHECK(DM_SUCCESS == dm_link_dial(DM_LINK_PROTO_IPC, acSock, 0u, &s_iMark));
+
+  test__watchdog_start(4000u);
+  (void)dm_run(dm_default_loop(), DM_RUN_DEFAULT);
+  TEST_CHECK((0 == g_iTimedOut) && (1 == g_iIpcAclRespOk));
+
+  /* dm_link_fini 后应复位回默认 OWNER_ONLY 配置 */
+  TEST_CHECK(DM_SUCCESS == dm_link_ipc_config_get(&stGot));
+  TEST_CHECK((DM_IPC_ACL_OWNER_ONLY == stGot.eAcl) && (0600u == stGot.u32UnixMode) &&
+             (0u == stGot.bRejectRemote));
+  return;
+}
+#endif /* DM_ENABLE_PROTO_IPC */
+
+static void test_wire_err_inc_public(void)
+{
+  dm_link_stats_st stBefore;
+  dm_link_stats_st stAfter;
+
+  TEST_CASE("link: public dm_link_wire_err_inc increments u64WireErrs");
+  memset(&stBefore, 0, sizeof(stBefore));
+  memset(&stAfter, 0, sizeof(stAfter));
+  dm_link_stats_get(&stBefore);
+  dm_link_wire_err_inc();
+  dm_link_stats_get(&stAfter);
+  TEST_CHECK((stBefore.u64WireErrs + 1u) == stAfter.u64WireErrs);
+  return;
+}
 
 int main(void)
 {
@@ -1260,14 +1515,29 @@ int main(void)
   printf("==== link tests (Wave 1) ====\n");
   test_frame_header();
   test_route_tx_and_owner();
+  test_pruned_proto_unreg();
+  test_wire_err_inc_public();
+#ifdef DM_ENABLE_PROTO_TCP
   test_tcp_e2e_bidir_and_hlen_ext();
+#endif
+#if defined(DM_ENABLE_PROTO_TCP) && defined(DM_ENABLE_PROTO_UDP) && defined(DM_ENABLE_PROTO_IPC)
   test_ipc_and_cross_proto_publish();
+#endif
+#ifdef DM_ENABLE_PROTO_UDP
   test_udp_limits_and_aging();
+#endif
 #ifdef DM_ENABLE_TLS
   test_tls_mtls_and_hot_reload();
 #endif
+#ifdef DM_ENABLE_SYS_SCENE
   test_sys_scene_e2e();
+#endif
+#if defined(DM_ENABLE_PROTO_UDP) || defined(DM_ENABLE_TLS)
   test_audit_regressions();
+#endif
+#ifdef DM_ENABLE_PROTO_IPC
+  test_link_ipc_acl_and_roundtrip();
+#endif
 
   (void)dm_run(dm_default_loop(), DM_RUN_DEFAULT);
   {

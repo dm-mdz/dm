@@ -17,15 +17,28 @@
  * 修改 DM_VERSION_* 时请同步 CMake 里的 project(VERSION ...)。
  */
 
-#define DM_VERSION_MAJOR 0 /* 主版本 */
-#define DM_VERSION_MINOR 1 /* 次版本 */
+#define DM_VERSION_MAJOR 3 /* 主版本 */
+#define DM_VERSION_MINOR 5 /* 次版本 */
 #define DM_VERSION_PATCH 0 /* 修订版本 */
 
 /* 发布版设为 1;设为 0 时,版本字符串会追加 DM_VERSION_SUFFIX。 */
-#define DM_VERSION_IS_RELEASE 0
-#define DM_VERSION_SUFFIX "dev"
+#define DM_VERSION_IS_RELEASE 1
+#define DM_VERSION_SUFFIX ""
 
 #define DM_VERSION_HEX                                                                             \
   (((0u + DM_VERSION_MAJOR) << 16u) | ((0u + DM_VERSION_MINOR) << 8u) | (0u + DM_VERSION_PATCH))
+
+#define DM_VERSION_STR_HELPER(x) #x
+#define DM_VERSION_STR(x) DM_VERSION_STR_HELPER(x)
+
+#if DM_VERSION_IS_RELEASE
+#define DM_VERSION_STRING                                                                          \
+  DM_VERSION_STR(DM_VERSION_MAJOR)                                                                 \
+  "." DM_VERSION_STR(DM_VERSION_MINOR) "." DM_VERSION_STR(DM_VERSION_PATCH)
+#else
+#define DM_VERSION_STRING                                                                          \
+  DM_VERSION_STR(DM_VERSION_MAJOR)                                                                 \
+  "." DM_VERSION_STR(DM_VERSION_MINOR) "." DM_VERSION_STR(DM_VERSION_PATCH) "-" DM_VERSION_SUFFIX
+#endif
 
 #endif /* DM_VERSION_H */

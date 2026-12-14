@@ -6,7 +6,9 @@
  * 线格式（网络序大端，基本头 16 字节 + 可选 4B 对齐扩展头 + TLV 载荷）：
  *   0..1B  : u16Magic (0xD44D "DM")
  *   2B     : ver(高 4bit = 1) | hlen(低 4bit，单位 4B，范围 [4, 15])
- *   3B     : type(高 3bit: 1=REQ / 2=RESP / 3=NOTIFY) | flag(低 5bit，当前必须为 0)
+ *   3B     : type(高 3bit: 1=REQ / 2=RESP / 3=NOTIFY) | flag(低 5bit:
+ *            DM_FRAME_F_ENCRYPT(0x01) / DM_FRAME_F_COMPRESS(0x02) / DM_FRAME_F_SENSITIVE(0x04)，
+ *            当前仅放行 0x04，其余预留位收到拒收)
  *   4..11B : 8B 语义复用联合区（REQ: opID+subOp+reqID / RESP: status+reqID / NOTIFY:
  * topicID+subID+seq） 12..15B: u32Len（紧随 hlen*4 之后的 TLV 载荷字节数）
  *
@@ -34,8 +36,9 @@ extern "C"
 #define DM_FRAME_T_RESP 2u   /* 响应帧（Response，按 u32ReqID 匹配原请求） */
 #define DM_FRAME_T_NOTIFY 3u /* 通知帧（Notify，单向事件或 1:N 推送，无需回包） */
 
-#define DM_FRAME_F_ENCRYPT (1u << 0)  /* 预留：载荷帧级加密标志（当前未支持，收到拒收） */
-#define DM_FRAME_F_COMPRESS (1u << 1) /* 预留：载荷压缩标志（当前未支持，收到拒收） */
+#define DM_FRAME_F_ENCRYPT (1u << 0)    /* 预留：载荷帧级加密标志（当前未支持，收到拒收） */
+#define DM_FRAME_F_COMPRESS (1u << 1)   /* 预留：载荷压缩标志（当前未支持，收到拒收） */
+#define DM_FRAME_F_SENSITIVE (1u << 2u) /* 0x04：敏感载荷标志（底层收发与解析缓冲释放前须擦零） */
 
 /* 请求帧元数据（仅 u8Type == DM_FRAME_T_REQ 时有效） */
 typedef struct dm_frame_req_meta
@@ -75,7 +78,8 @@ typedef struct dm_frame_head
   uint8 u8Ver;        /* 协议版本 DM_FRAME_VER */
   uint8 u8Hlen;       /* 总帧头长度（单位 4B，默认 4 即 16B，范围 [4, 15]） */
   uint8 u8Type;       /* DM_FRAME_T_REQ / RESP / NOTIFY */
-  uint8 u8Flag;       /* 标志位掩码 DM_FRAME_F_*（当前未支持任何标志，填 0） */
+  uint8 u8Flag;       /* 标志位掩码 DM_FRAME_F_*（支持 ENCRYPT 0x01 / COMPRESS 0x02 / SENSITIVE
+                         0x04，当前放行 0x04） */
   dm_frame_meta_ut u; /* 按 u8Type 解释的 8B 元数据 */
   uint32 u32Len;      /* 紧随完整帧头后的 TLV 载荷字节数 */
 } dm_frame_head_st;
@@ -198,7 +202,8 @@ static inline int dm_frame_get(dm_in const uint8 *pu8In, dm_out dm_frame_head_st
   u8Flag = (uint8)((uint)pu8In[3] & 0x1Fu);
 
   if ((DM_FRAME_MAGIC != u16Magic) || (DM_FRAME_VER != u8Ver) || (u8Hlen < DM_FRAME_HLEN_MIN) ||
-      (u8Hlen > DM_FRAME_HLEN_MAX) || (!dm_frame_type_valid(u8Type)) || (0u != u8Flag))
+      (u8Hlen > DM_FRAME_HLEN_MAX) || (!dm_frame_type_valid(u8Type)) ||
+      (0u != ((uint)u8Flag & (~(uint)DM_FRAME_F_SENSITIVE))))
   {
     return -1;
   }

@@ -9,14 +9,18 @@
 
 #define DM_LOG_MOD "dm"
 #include <dm.h>
+#ifdef DM_ENABLE_GATHER
 #include <dm/gather.h>
+#endif
 #include <dm/link.h>
 #ifdef DM_ENABLE_TLS
 #include <dm/link_tls.h>
 #endif
 #include <dm/log.h>
 #include <dm/mem.h>
+#ifdef DM_ENABLE_MOD
 #include <dm/mod.h>
+#endif
 
 #include "link/link_internal.h"
 
@@ -35,13 +39,27 @@
 #define DM__MAIN_STATE_DRAINING 1u
 #define DM__MAIN_STATE_STOPPED 2u
 
+#ifdef DM_ENABLE_SYS_SCENE
 typedef void (*dm__sys_shutdown_cb)(dm_in int iExitCode, dm_in uint32 u32DrainMs);
 extern int dm__sys_scene_init(dm_in dm__sys_shutdown_cb pfOnShutdown);
+#endif
 extern void dm__mem_mark_custom_allocator(void);
 
 static struct sockaddr_in g_listen_addr4;
 static struct sockaddr_in6 g_listen_addr6;
 static int g_listen_port = DM__DEFAULT_LISTEN_PORT;
+/* 线程亲和与初始化阶段受 dm_once + dm_mutex 保护，跨平台零 TSan 竞态 */
+static dm_once_t g_stStateOnce = DM_ONCE_INIT;
+static dm_mutex_t g_stStateMutex;
+static dm_thread_t g_stLoopThread;
+static bool_t g_bLoopThreadSet = DM_FALSE;
+static bool_t g_bInInit = DM_FALSE;
+
+static void dm__state_lock_init(void)
+{
+  (void)dm_mutex_init(&g_stStateMutex);
+  return;
+}
 
 static void dm__listen_addr_init(void)
 {
@@ -86,6 +104,55 @@ void dm_set_listen_port(dm_in uint16 u16Port)
   return;
 }
 
+void dm_set_loop_thread(void)
+{
+  dm_once(&g_stStateOnce, dm__state_lock_init);
+  dm_mutex_lock(&g_stStateMutex);
+  g_stLoopThread = dm_thread_self();
+  g_bLoopThreadSet = DM_TRUE;
+  dm_mutex_unlock(&g_stStateMutex);
+  return;
+}
+
+void dm_set_init_phase(dm_in bool_t bInInit)
+{
+  dm_once(&g_stStateOnce, dm__state_lock_init);
+  dm_mutex_lock(&g_stStateMutex);
+  g_bInInit = (DM_FALSE != bInInit) ? DM_TRUE : DM_FALSE;
+  dm_mutex_unlock(&g_stStateMutex);
+  return;
+}
+
+bool_t dm_in_loop(void)
+{
+  dm_thread_t stCur;
+  dm_thread_t stLoop;
+  bool_t bSet = DM_FALSE;
+
+  dm_once(&g_stStateOnce, dm__state_lock_init);
+  dm_mutex_lock(&g_stStateMutex);
+  bSet = g_bLoopThreadSet;
+  stLoop = g_stLoopThread;
+  dm_mutex_unlock(&g_stStateMutex);
+  if (DM_FALSE == bSet)
+  {
+    return DM_FALSE;
+  }
+  stCur = dm_thread_self();
+  return (0 != dm_thread_equal(&stCur, &stLoop)) ? DM_TRUE : DM_FALSE;
+}
+
+bool_t dm_in_init(void)
+{
+  bool_t bInInit = DM_FALSE;
+
+  dm_once(&g_stStateOnce, dm__state_lock_init);
+  dm_mutex_lock(&g_stStateMutex);
+  bInInit = g_bInInit;
+  dm_mutex_unlock(&g_stStateMutex);
+  return bInInit;
+}
+
 typedef struct
 {
   dm_malloc_func local_malloc;
@@ -121,20 +188,6 @@ static dm__allocator_st g_stAllocator = {
     dm__slub_free,
 };
 
-static void dm__build_version_string(dm_out char *buf, dm_in size_t len)
-{
-  if (DM_VERSION_IS_RELEASE)
-  {
-    (void)snprintf(buf, len, "%u.%u.%u", DM_VERSION_MAJOR, DM_VERSION_MINOR, DM_VERSION_PATCH);
-  }
-  else
-  {
-    (void)snprintf(buf, len, "%u.%u.%u-%s", DM_VERSION_MAJOR, DM_VERSION_MINOR, DM_VERSION_PATCH,
-                   DM_VERSION_SUFFIX);
-  }
-  return;
-}
-
 unsigned int dm_version(void)
 {
   return DM_VERSION_HEX;
@@ -147,9 +200,7 @@ unsigned int dm_version_hex(void)
 
 const char *dm_version_string(void)
 {
-  static char s_acVerBuf[64];
-  dm__build_version_string(s_acVerBuf, sizeof(s_acVerBuf));
-  return s_acVerBuf;
+  return DM_VERSION_STRING;
 }
 
 int dm_hello(void)
@@ -270,6 +321,7 @@ static uint64 g_u64DrainDeadlineMs = 0u;
 static uint8 g_u8MainState = DM__MAIN_STATE_RUNNING;
 static int g_iMainExitCode = DM_SUCCESS;
 
+#if defined(DM_ENABLE_PROTO_TCP) || defined(DM_ENABLE_PROTO_UDP) || defined(DM_ENABLE_TLS)
 static int dm__env_parse_port(dm_in const char *pcEnvName, dm_in int iDefault)
 {
   const char *pcVal = getenv(pcEnvName);
@@ -287,6 +339,7 @@ static int dm__env_parse_port(dm_in const char *pcEnvName, dm_in int iDefault)
   }
   return (int)lVal;
 }
+#endif
 
 static void dm__main_timer_close_cb(dm_in dm_handle_st *pstHandle)
 {
@@ -314,9 +367,13 @@ static void dm__main_do_shutdown(void)
   }
 
   /* 严格倒序清理：动态模块 -> 通信层 -> 服务层 -> 进程信号句柄 */
+#ifdef DM_ENABLE_MOD
   dm_mod_fini();
+#endif
   dm_link_fini();
+#ifdef DM_ENABLE_GATHER
   dm_gather_fini();
+#endif
   if (!dm_is_closing((dm_handle_st *)&g_stSigInt))
   {
     dm_close((dm_handle_st *)&g_stSigInt, NULL);
@@ -390,12 +447,20 @@ static void dm__main_on_signal(dm_in dm_signal_st *pstSignal, dm_in int iSignum)
 
 static int dm__main_start_listeners(void)
 {
+#if defined(DM_ENABLE_PROTO_TCP) || defined(DM_ENABLE_PROTO_UDP)
   int iPort = dm__env_parse_port("DM_LISTEN_PORT", dm_get_listen_port());
+#endif
+#ifdef DM_ENABLE_PROTO_IPC
   const char *pcIpc = getenv("DM_IPC_PATH");
+#endif
+#if defined(DM_ENABLE_PROTO_TCP) || defined(DM_ENABLE_PROTO_IPC) || defined(DM_ENABLE_TLS)
   int iRc = DM_SUCCESS;
+#endif
 
+#if defined(DM_ENABLE_PROTO_TCP) || defined(DM_ENABLE_PROTO_UDP)
   if (iPort > 0)
   {
+#ifdef DM_ENABLE_PROTO_TCP
     iRc = dm_link_listen(DM_LINK_PROTO_TCP, "127.0.0.1", (uint16)iPort);
     if (DM_SUCCESS != iRc)
     {
@@ -406,6 +471,8 @@ static int dm__main_start_listeners(void)
     {
       DM_LOG_WARN("[dm] TCP listen [::1]:%d skipped", iPort);
     }
+#endif
+#ifdef DM_ENABLE_PROTO_UDP
     if (DM_SUCCESS != dm_link_listen(DM_LINK_PROTO_UDP, "127.0.0.1", (uint16)iPort))
     {
       DM_LOG_WARN("[dm] UDP listen 127.0.0.1:%d skipped", iPort);
@@ -414,8 +481,11 @@ static int dm__main_start_listeners(void)
     {
       DM_LOG_WARN("[dm] UDP listen [::1]:%d skipped", iPort);
     }
-    DM_LOG_INFO("[dm] listening TCP+UDP on loopback:%d", iPort);
+#endif
+    DM_LOG_INFO("[dm] listening loopback:%d", iPort);
   }
+#endif
+#ifdef DM_ENABLE_PROTO_IPC
   if ((NULL != pcIpc) && ('\0' != pcIpc[0]))
   {
     iRc = dm_link_listen(DM_LINK_PROTO_IPC, pcIpc, 0u);
@@ -426,6 +496,7 @@ static int dm__main_start_listeners(void)
     }
     DM_LOG_INFO("[dm] listening IPC on %s", pcIpc);
   }
+#endif
 #ifdef DM_ENABLE_TLS
   {
     int iTlsPort = dm__env_parse_port("DM_TLS_PORT", 0);
@@ -458,6 +529,10 @@ static int dm__main_start_listeners(void)
     }
   }
 #endif
+#if !defined(DM_ENABLE_PROTO_TCP) && !defined(DM_ENABLE_PROTO_UDP) &&                              \
+    !defined(DM_ENABLE_PROTO_IPC) && !defined(DM_ENABLE_TLS)
+  DM_LOG_INFO("[dm] no built-in transport enabled");
+#endif
   return DM_SUCCESS;
 }
 
@@ -473,6 +548,8 @@ DM_API int dm_main(int argc, char **argv)
   g_u64DrainDeadlineMs = 0u;
   g_iMainExitCode = DM_SUCCESS;
 
+  dm_set_loop_thread();
+  dm_set_init_phase(DM_TRUE);
   dm_mem_tag_init();
   loop = dm_default_loop();
   (void)dm_hello();
@@ -481,29 +558,41 @@ DM_API int dm_main(int argc, char **argv)
   if (DM_SUCCESS != iErrCode)
   {
     fprintf(stderr, "[dm] dm_link_init failed: %s\n", dm_errno_str(iErrCode));
+    dm_set_init_phase(DM_FALSE);
     return iErrCode;
   }
+#ifdef DM_ENABLE_MOD
   iErrCode = dm_mod_init(NULL);
   if (DM_SUCCESS != iErrCode)
   {
     fprintf(stderr, "[dm] dm_mod_init failed: %s\n", dm_errno_str(iErrCode));
     dm_link_fini();
+    dm_set_init_phase(DM_FALSE);
     return iErrCode;
   }
+#endif
+#ifdef DM_ENABLE_SYS_SCENE
   iErrCode = dm__sys_scene_init(dm__main_request_drain);
   if (DM_SUCCESS != iErrCode)
   {
     fprintf(stderr, "[dm] dm__sys_scene_init failed: %s\n", dm_errno_str(iErrCode));
+#ifdef DM_ENABLE_MOD
     dm_mod_fini();
+#endif
     dm_link_fini();
+    dm_set_init_phase(DM_FALSE);
     return iErrCode;
   }
+#endif
   iErrCode = dm__main_start_listeners();
   if (DM_SUCCESS != iErrCode)
   {
     fprintf(stderr, "[dm] start listeners failed: %s\n", dm_errno_str(iErrCode));
+#ifdef DM_ENABLE_MOD
     dm_mod_fini();
+#endif
     dm_link_fini();
+    dm_set_init_phase(DM_FALSE);
     return iErrCode;
   }
 
@@ -512,6 +601,7 @@ DM_API int dm_main(int argc, char **argv)
   (void)dm_signal_init(loop, &g_stSigTerm);
   (void)dm_signal_start(&g_stSigTerm, dm__main_on_signal, SIGTERM);
 
+  dm_set_init_phase(DM_FALSE);
   iErrCode = dm_run(loop, DM_RUN_DEFAULT);
   if (DM_SUCCESS != iErrCode)
   {

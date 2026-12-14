@@ -51,6 +51,7 @@ typedef struct dm_plug_req
   const void *pvReq;   /* 请求 TLV 载荷指针（uReqLen==0 时可 NULL） */
   size_t uReqLen;      /* 请求载荷字节数 */
   uint32 u32TimeoutMs; /* 本次请求超时毫秒（0 = 默认 5000ms） */
+  uint8 u8Flag;        /* 帧头标志位（默认 0；敏感载荷填 DM_FRAME_F_SENSITIVE） */
 } dm_plug_req_st;
 
 /* 同步请求返回结果结构体（使用完毕须调 dm_plug_resp_free 释放 pu8Body） */

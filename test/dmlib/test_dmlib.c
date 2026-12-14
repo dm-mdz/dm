@@ -8,7 +8,9 @@
 
 #define DM_LOG_MOD "tlog"
 #include <dm.h>
+#ifdef DM_ENABLE_GATHER
 #include <dm/gather.h>
+#endif
 #include <dm/list.h>
 #include <dm/hash.h>
 #include <dm/mem.h>
@@ -313,6 +315,46 @@ static void test_mem(void)
 }
 
 /* ============================ tlv & frame64 ============================ */
+static void test_mem_zeroize(void)
+{
+  uint8 au8Buf[33];
+  uint8 *pu8Heap = NULL;
+  size_t uIdx = 0u;
+  size_t uBefore = 0u;
+
+  TEST_CASE("mem_zeroize: NULL/zero-len guard, exact wipe, boundary preserved");
+  dm_mem_zeroize(NULL, 0u);
+  dm_mem_zeroize(NULL, 64u);
+
+  memset(au8Buf, 0xA5, sizeof(au8Buf));
+  dm_mem_zeroize(au8Buf, 0u);
+  TEST_CHECK(0xA5u == au8Buf[0]);
+  TEST_CHECK(0xA5u == au8Buf[32]);
+
+  dm_mem_zeroize(au8Buf, 32u);
+  for (uIdx = 0u; uIdx < 32u; uIdx++)
+  {
+    TEST_CHECK(0u == au8Buf[uIdx]);
+  }
+  TEST_CHECK(0xA5u == au8Buf[32]);
+
+  uBefore = dm_mem_leaked_bytes();
+  pu8Heap = (uint8 *)dm_malloc_tag(17u, DM_MEM_TAG_UV_OTHER);
+  TEST_CHECK(NULL != pu8Heap);
+  if (NULL != pu8Heap)
+  {
+    memset(pu8Heap, 0x5A, 17u);
+    dm_mem_zeroize(pu8Heap, 17u);
+    for (uIdx = 0u; uIdx < 17u; uIdx++)
+    {
+      TEST_CHECK(0u == pu8Heap[uIdx]);
+    }
+    dm_free_tag(pu8Heap);
+  }
+  TEST_CHECK(uBefore == dm_mem_leaked_bytes());
+  return;
+}
+
 static void test_tlv(void)
 {
   uint8 au8Buf[128];
@@ -533,6 +575,7 @@ static void test_log(void)
   return;
 }
 
+#ifdef DM_ENABLE_GATHER
 /* ============================ gather (N:1 共享单 timer) ============================ */
 typedef struct test_gather_rec
 {
@@ -722,6 +765,7 @@ static void test_gather(void)
   TEST_CHECK(0u == stStat.u64LiveBlocks);
   return;
 }
+#endif /* DM_ENABLE_GATHER */
 
 /* ============================ custom allocator vs tag_init ============================ */
 static int g_iCustomAllocs = 0;
@@ -790,16 +834,305 @@ static void test_mem_replace_guard(void)
   return;
 }
 
-int main(void)
+/* ============================ os_argv (跨平台 UTF-8 命令行) ============================ */
+#define TEST_ARGV_UTF8_FLAG "--argv-utf8-echo"
+/* UTF-8: 中文/"引号"测试 */
+#define TEST_ARGV_UTF8_ZH                                                                          \
+  "\xE4\xB8\xAD\xE6\x96\x87/\"\xE5\xBC\x95\xE5\x8F\xB7\"\xE6\xB5\x8B\xE8\xAF\x95"
+
+typedef struct test_argv_child
 {
+  int iExited;
+  int64 i64ExitStatus;
+} test_argv_child_st;
+
+static void test__argv_child_on_exit(dm_in dm_process_st *pstProc, dm_in int64 i64Status,
+                                     dm_in int iTermSig)
+{
+  test_argv_child_st *pstCtx = (test_argv_child_st *)pstProc->data;
+  (void)iTermSig;
+  if (NULL != pstCtx)
+  {
+    pstCtx->iExited = 1;
+    pstCtx->i64ExitStatus = i64Status;
+  }
+  dm_close((dm_handle_st *)pstProc, NULL);
+  return;
+}
+
+static int test__argv_utf8_child_main(dm_in int iArgc, dm_in char **ppcArgv)
+{
+  int iOutArgc = 0;
+  char **ppcOut = NULL;
+  dm_mem_tag_stat_st stStat;
+  int iOk = 1;
+
+  if (DM_SUCCESS != dm_os_argv_utf8(iArgc, ppcArgv, &iOutArgc, &ppcOut))
+  {
+    return 2;
+  }
+  if ((5 != iOutArgc) || (NULL == ppcOut) || (NULL == ppcOut[0]) || (NULL != ppcOut[5]) ||
+      (0 != strcmp(ppcOut[1], TEST_ARGV_UTF8_FLAG)) || (0 != strcmp(ppcOut[2], "")) ||
+      (0 != strcmp(ppcOut[3], "hello world")) || (0 != strcmp(ppcOut[4], TEST_ARGV_UTF8_ZH)))
+  {
+    iOk = 0;
+  }
+  dm_os_argv_free(iOutArgc, ppcOut);
+
+  memset(&stStat, 0, sizeof(stStat));
+  dm_mem_tag_stat(DM_MEM_TAG_INFRA_OS, &stStat);
+  if ((0u != stStat.u64LiveBytes) || (0u != stStat.u64LiveBlocks))
+  {
+    iOk = 0;
+  }
+  return (0 != iOk) ? 0 : 1;
+}
+
+static void test_os_argv_utf8(dm_in int iMainArgc, dm_in char **ppcMainArgv)
+{
+  int iOutArgc = 123;
+  char **ppcOut = NULL;
+  dm_mem_tag_stat_st stStat;
+  char acSelf[1024] = {0};
+  size_t uSelfLen = sizeof(acSelf);
+  const char *pcTagName = NULL;
+
+  TEST_CASE("os_argv: NULL/invalid checks, argc=0, UTF-8/space/quote child spawn, 0 SLUB leak");
+
+  pcTagName = dm_mem_tag_get_name(DM_MEM_TAG_INFRA_OS);
+  TEST_CHECK((NULL != pcTagName) && (0 == strcmp(pcTagName, "infra.os")));
+
+  /* 1) 非法出参校验与安全空释放 */
+  TEST_CHECK(DM_INVALID == dm_os_argv_utf8(0, NULL, NULL, &ppcOut));
+  TEST_CHECK(DM_INVALID == dm_os_argv_utf8(0, NULL, &iOutArgc, NULL));
+  dm_os_argv_free(0, NULL);
+  dm_os_argv_free(4, NULL);
+
+#if !defined(_WIN32)
+  /* 2) POSIX 非法入参、argc=0、空串/空格/引号/中文深拷贝 */
+  TEST_CHECK(DM_INVALID == dm_os_argv_utf8(-1, NULL, &iOutArgc, &ppcOut));
+  TEST_CHECK((0 == iOutArgc) && (NULL == ppcOut));
+  TEST_CHECK(DM_INVALID == dm_os_argv_utf8(2, NULL, &iOutArgc, &ppcOut));
+  TEST_CHECK((0 == iOutArgc) && (NULL == ppcOut));
+
+  TEST_CHECK(DM_SUCCESS == dm_os_argv_utf8(0, NULL, &iOutArgc, &ppcOut));
+  TEST_CHECK((0 == iOutArgc) && (NULL != ppcOut) && (NULL == ppcOut[0]));
+  dm_os_argv_free(iOutArgc, ppcOut);
+
+  {
+    char *apcFake[] = {"prog", "", "hello world", TEST_ARGV_UTF8_ZH, NULL};
+    TEST_CHECK(DM_SUCCESS == dm_os_argv_utf8(5, apcFake, &iOutArgc, &ppcOut));
+    TEST_CHECK((5 == iOutArgc) && (NULL != ppcOut) && (NULL == ppcOut[5]));
+    if ((5 == iOutArgc) && (NULL != ppcOut))
+    {
+      TEST_CHECK((ppcOut[0] != apcFake[0]) && (0 == strcmp(ppcOut[0], "prog")));
+      TEST_CHECK(0 == strcmp(ppcOut[1], ""));
+      TEST_CHECK(0 == strcmp(ppcOut[2], "hello world"));
+      TEST_CHECK(0 == strcmp(ppcOut[3], TEST_ARGV_UTF8_ZH));
+      TEST_CHECK(0 == strcmp(ppcOut[4], ""));
+    }
+    dm_os_argv_free(iOutArgc, ppcOut);
+  }
+#endif
+
+  /* 3) 当前进程实参（含 Win32 GetCommandLineW/CommandLineToArgvW 路径） */
+  TEST_CHECK(DM_SUCCESS == dm_os_argv_utf8(iMainArgc, ppcMainArgv, &iOutArgc, &ppcOut));
+  TEST_CHECK((iOutArgc >= 1) && (NULL != ppcOut) && (NULL != ppcOut[0]) &&
+             (NULL == ppcOut[iOutArgc]));
+  dm_os_argv_free(iOutArgc, ppcOut);
+
+  /* 4) 真实子进程往返：验证三端（尤其 Win11 CommandLineToArgvW）空串/空格/引号/中文 UTF-8 实参 */
+  TEST_CHECK(0 == dm_exepath(acSelf, &uSelfLen));
+  {
+    dm_loop_st stLoop;
+    dm_process_st stProc;
+    dm_process_options_st stOpt;
+    test_argv_child_st stChild;
+    char acFlag[] = TEST_ARGV_UTF8_FLAG;
+    char acEmpty[] = "";
+    char acSpace[] = "hello world";
+    char acZh[] = TEST_ARGV_UTF8_ZH;
+    char *apcArgs[] = {acSelf, acFlag, acEmpty, acSpace, acZh, NULL};
+
+    memset(&stLoop, 0, sizeof(stLoop));
+    memset(&stProc, 0, sizeof(stProc));
+    memset(&stOpt, 0, sizeof(stOpt));
+    memset(&stChild, 0, sizeof(stChild));
+    TEST_CHECK(0 == dm_loop_init(&stLoop));
+    stOpt.file = acSelf;
+    stOpt.args = apcArgs;
+    stOpt.exit_cb = test__argv_child_on_exit;
+    stProc.data = &stChild;
+    TEST_CHECK(0 == dm_spawn(&stLoop, &stProc, &stOpt));
+    (void)dm_run(&stLoop, DM_RUN_DEFAULT);
+    TEST_CHECK(0 == dm_loop_close(&stLoop));
+    TEST_CHECK((1 == stChild.iExited) && (0 == stChild.i64ExitStatus));
+  }
+
+  /* 5) SLUB DM_MEM_TAG_INFRA_OS 0 泄漏断言 */
+  memset(&stStat, 0, sizeof(stStat));
+  dm_mem_tag_stat(DM_MEM_TAG_INFRA_OS, &stStat);
+  TEST_CHECK((0u == stStat.u64LiveBytes) && (0u == stStat.u64LiveBlocks));
+  TEST_CHECK(stStat.u64TotalAllocs > 0u);
+  return;
+}
+
+static void test_version(void)
+{
+  TEST_CASE("version: dm_version_string() == 3.5.0 and DM_VERSION_HEX == 0x030500");
+  TEST_CHECK(0 == strcmp(dm_version_string(), "3.5.0"));
+  TEST_CHECK(0x030500u == dm_version());
+  TEST_CHECK(0x030500u == dm_version_hex());
+  return;
+}
+
+static void test__worker_loop_probe(void *pvArg)
+{
+  bool_t *pbInLoop = (bool_t *)pvArg;
+
+  if (NULL != pbInLoop)
+  {
+    *pbInLoop = dm_in_loop();
+  }
+  return;
+}
+
+static void test_ext_neutral_contract(void)
+{
+  size_t uBefore = 0u;
+  size_t uDuring = 0u;
+  size_t uAfter = 0u;
+  void *pvBuf = NULL;
+  dm_thread_t stTid;
+  bool_t bWorkerInLoop = DM_TRUE;
+
+  TEST_CASE("ext_neutral_contract: loop/init affinity, ext errno/tag, dm_mem_leaked_bytes");
+  TEST_CHECK(DM_FALSE == dm_in_init());
+  dm_set_init_phase(DM_TRUE);
+  TEST_CHECK(DM_TRUE == dm_in_init());
+  dm_set_init_phase(DM_FALSE);
+  TEST_CHECK(DM_FALSE == dm_in_init());
+
+  dm_set_loop_thread();
+  TEST_CHECK(DM_TRUE == dm_in_loop());
+  memset(&stTid, 0, sizeof(stTid));
+  TEST_CHECK(0 == dm_thread_create(&stTid, test__worker_loop_probe, &bWorkerInLoop));
+  TEST_CHECK(0 == dm_thread_join(&stTid));
+  TEST_CHECK(DM_FALSE == bWorkerInLoop);
+
+  TEST_CHECK(0 == strcmp(dm_errno_str(DM_ERR_EXT_BASE), "extension error"));
+  TEST_CHECK(0 == strcmp(dm_errno_str(DM_ERR_EXT_MIN), "extension error"));
+
+  dm_mem_tag_name(DM_MEM_TAG_EXT_0, "ext.slot0");
+  TEST_CHECK(0 == strcmp(dm_mem_tag_get_name(DM_MEM_TAG_EXT_0), "ext.slot0"));
+  uBefore = dm_mem_leaked_bytes();
+  pvBuf = dm_malloc_tag(128u, DM_MEM_TAG_EXT_0);
+  TEST_CHECK(NULL != pvBuf);
+  uDuring = dm_mem_leaked_bytes();
+  TEST_CHECK(uDuring >= (uBefore + 128u));
+  dm_free_tag(pvBuf);
+  uAfter = dm_mem_leaked_bytes();
+  TEST_CHECK(uAfter == uBefore);
+  return;
+}
+
+typedef struct
+{
+  int iWorkerId;
+  int iErrCount;
+  const char *pcVerPtr;
+} test__dm_race_ctx_st;
+
+static void test__dm_race_worker(void *pvArg)
+{
+  test__dm_race_ctx_st *pstCtx = (test__dm_race_ctx_st *)pvArg;
+  const char *pcFirst = NULL;
+  int iIter = 0;
+
+  if (NULL == pstCtx)
+  {
+    return;
+  }
+  pcFirst = dm_version_string();
+  pstCtx->pcVerPtr = pcFirst;
+  for (iIter = 0; iIter < 2000; iIter++)
+  {
+    const char *pcCur = dm_version_string();
+    if ((pcCur != pcFirst) || (0 != strcmp(pcCur, DM_VERSION_STRING)))
+    {
+      pstCtx->iErrCount++;
+    }
+    if (0 == (pstCtx->iWorkerId % 2))
+    {
+      dm_set_loop_thread();
+      dm_set_init_phase((0 == (iIter % 2)) ? DM_TRUE : DM_FALSE);
+    }
+    else
+    {
+      (void)dm_in_loop();
+      (void)dm_in_init();
+    }
+  }
+  return;
+}
+
+static void test_dm_thread_safety(void)
+{
+  enum
+  {
+    DM_RACE_THREADS = 4
+  };
+  dm_thread_t astTids[DM_RACE_THREADS];
+  test__dm_race_ctx_st astCtx[DM_RACE_THREADS];
+  const char *pcMainVer = NULL;
+  int iIdx = 0;
+
+  TEST_CASE("dm_thread_safety: concurrent dm_version_string, loop/init affinity");
+  pcMainVer = dm_version_string();
+  TEST_CHECK(0 == strcmp(pcMainVer, DM_VERSION_STRING));
+  memset(astTids, 0, sizeof(astTids));
+  memset(astCtx, 0, sizeof(astCtx));
+
+  for (iIdx = 0; iIdx < DM_RACE_THREADS; iIdx++)
+  {
+    astCtx[iIdx].iWorkerId = iIdx;
+    TEST_CHECK(0 == dm_thread_create(&astTids[iIdx], test__dm_race_worker, &astCtx[iIdx]));
+  }
+  for (iIdx = 0; iIdx < DM_RACE_THREADS; iIdx++)
+  {
+    TEST_CHECK(0 == dm_thread_join(&astTids[iIdx]));
+    TEST_CHECK(0 == astCtx[iIdx].iErrCount);
+    TEST_CHECK(pcMainVer == astCtx[iIdx].pcVerPtr);
+  }
+
+  dm_set_init_phase(DM_FALSE);
+  dm_set_loop_thread();
+  TEST_CHECK(DM_TRUE == dm_in_loop());
+  TEST_CHECK(DM_FALSE == dm_in_init());
+  return;
+}
+
+int main(int iArgc, char **ppcArgv)
+{
+  if ((iArgc >= 2) && (0 == strcmp(ppcArgv[1], TEST_ARGV_UTF8_FLAG)))
+  {
+    return test__argv_utf8_child_main(iArgc, ppcArgv);
+  }
   setvbuf(stdout, NULL, _IONBF, 0);
   printf("==== dmlib tests ====\n");
+  test_version();
   test_list();
   test_hash();
   test_mem();
+  test_mem_zeroize();
   test_tlv();
   test_log();
+#ifdef DM_ENABLE_GATHER
   test_gather();
+#endif
+  test_os_argv_utf8(iArgc, ppcArgv);
+  test_ext_neutral_contract();
+  test_dm_thread_safety();
   test_mem_replace_guard();
   printf("==== %d passed, %d failed ====\n", g_iPass, g_iFail);
   return (g_iFail > 0) ? 1 : 0;

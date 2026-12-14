@@ -253,6 +253,26 @@ static void test_tier_a_protocol(void)
   TEST_CHECK((1 == stH.iGotNote) && (0x2009u == stH.u16NoteTopic) && (17u == stH.u32NoteSeq) &&
              (0 == strcmp(stH.acNoteBody, "note")));
 
+  /* 3) Tier A u8Flag 透传（DM_FRAME_F_SENSITIVE=0x04）与非法 flag 拒收 */
+  memset(&stRec, 0, sizeof(stRec));
+  memset(&stOpt, 0, sizeof(stOpt));
+  stOpt.u16OpID = 0x1002u;
+  stOpt.pvBody = "sec";
+  stOpt.uBodyLen = 3u;
+  stOpt.pfOnResp = test__on_resp;
+  stOpt.pvUserdata = &stRec;
+  stOpt.u8Flag = (uint8)DM_FRAME_F_SENSITIVE;
+  u32ReqID = 0u;
+  TEST_CHECK(DM_PLUG_OK == dm_plug_request(pstP, &stOpt, &u32ReqID));
+  TEST_CHECK((0u != u32ReqID) && (19u == stH.uLastTxLen));
+  TEST_CHECK(0 == dm_frame_get(stH.au8LastTx, &stHead));
+  TEST_CHECK((DM_FRAME_T_REQ == stHead.u8Type) && (DM_FRAME_F_SENSITIVE == stHead.u8Flag) &&
+             (0x1002u == stHead.u.stReq.u16OpID));
+  TEST_CHECK(DM_PLUG_OK == dm_plug_request_cancel(pstP, u32ReqID));
+
+  stOpt.u8Flag = (uint8)DM_FRAME_F_ENCRYPT;
+  TEST_CHECK(DM_PLUG_ERR_ARG == dm_plug_request(pstP, &stOpt, &u32ReqID));
+
   /* 坏 flag 帧必须触发 DM_PLUG_ERR_WIRE */
   au8Wire[3] = (uint8)((DM_FRAME_T_NOTIFY << 5u) | DM_FRAME_F_ENCRYPT);
   (void)dm_plug_on_bytes(pstP, au8Wire, 16u);
@@ -269,9 +289,12 @@ static void test_tier_a_protocol(void)
 #define TEST_B_OP_SUB_AND_PUSH 0x6002u
 #define TEST_B_OP_REV_TRIG 0x6003u
 #define TEST_B_OP_HOLD 0x6004u
+#define TEST_B_OP_FLAG_ECHO 0x6005u
 #define TEST_B_OP_STOP 0x60FFu
 #define TEST_B_OP_CLIENT_PING 0x6101u
 #define TEST_B_TOPIC_EVT 0x6201u
+
+#if defined(DM_ENABLE_PROTO_TCP) || defined(DM_ENABLE_PROTO_IPC)
 
 typedef struct test_srv_cfg
 {
@@ -343,6 +366,22 @@ static int test__srv_on_hold(dm_in void *pvArg)
   return DM_SUCCESS;
 }
 
+static int test__srv_on_flag_echo(dm_in void *pvArg)
+{
+  dm_link_msg_st *pstMsg = (dm_link_msg_st *)pvArg;
+  uint8 au8Out[8];
+  uint32 u32Len = 1u;
+
+  au8Out[0] = pstMsg->u8Flag;
+  if ((NULL != pstMsg->pu8Data) && (pstMsg->u32Len > 0u))
+  {
+    au8Out[1] = pstMsg->pu8Data[0];
+    au8Out[2] = pstMsg->pu8Data[pstMsg->u32Len - 1u];
+    u32Len = 3u;
+  }
+  return dm_link_response(pstMsg->u64ConnID, pstMsg->u32Seq, DM_SUCCESS, au8Out, u32Len);
+}
+
 static int test__srv_on_stop(dm_in void *pvArg)
 {
   dm_link_msg_st *pstMsg = (dm_link_msg_st *)pvArg;
@@ -379,16 +418,26 @@ static void test__srv_thread(dm_io void *pvArg)
   }
   if (DM_SUCCESS == iRc)
   {
+    iRc = dm_link_request_register(TEST_B_OP_FLAG_ECHO, test__srv_on_flag_echo, NULL, NULL);
+  }
+#ifdef DM_ENABLE_PROTO_TCP
+  if (DM_SUCCESS == iRc)
+  {
     iRc = dm_link_listen(DM_LINK_PROTO_TCP, "127.0.0.1", TEST_B_PORT);
   }
+#endif
+#ifdef DM_ENABLE_PROTO_UDP
   if (DM_SUCCESS == iRc)
   {
     iRc = dm_link_listen(DM_LINK_PROTO_UDP, "127.0.0.1", TEST_B_PORT);
   }
+#endif
+#ifdef DM_ENABLE_PROTO_IPC
   if (DM_SUCCESS == iRc)
   {
     iRc = dm_link_listen(DM_LINK_PROTO_IPC, g_stSrv.acIpcPath, 0u);
   }
+#endif
 #ifdef DM_ENABLE_TLS
   if (DM_SUCCESS == iRc)
   {
@@ -643,6 +692,81 @@ static void test__echo_one_proto(dm_in uint16 u16Proto, dm_in const char *pcHost
   return;
 }
 
+static void test__flag_one_proto(dm_in uint16 u16Proto, dm_in const char *pcHost,
+                                 dm_in uint16 u16Port, dm_in int bLarge)
+{
+  dm_plug_client_opt_st stOpt;
+  dm_plug_client_t *pstCli = NULL;
+  dm_plug_req_st stReq;
+  dm_plug_resp_st stResp;
+  int iErr = 0;
+
+  memset(&stOpt, 0, sizeof(stOpt));
+  stOpt.u16Proto = u16Proto;
+  stOpt.pcHost = pcHost;
+  stOpt.u16Port = u16Port;
+  stOpt.bBgThread = 0;
+  pstCli = dm_plug_client_open(&stOpt, &iErr);
+  TEST_CHECK((NULL != pstCli) && (DM_PLUG_OK == iErr));
+  if (NULL != pstCli)
+  {
+    /* 1) 默认 u8Flag == 0 */
+    memset(&stReq, 0, sizeof(stReq));
+    stReq.u16OpID = TEST_B_OP_FLAG_ECHO;
+    stReq.pvReq = "plain_msg";
+    stReq.uReqLen = 9u;
+    memset(&stResp, 0, sizeof(stResp));
+    TEST_CHECK(DM_PLUG_OK == dm_plug_client_request(pstCli, &stReq, &stResp));
+    TEST_CHECK((0 == stResp.iStatus) && (3u == stResp.uLen) && (0u == stResp.pu8Body[0]) &&
+               ('p' == stResp.pu8Body[1]) && ('g' == stResp.pu8Body[2]));
+    dm_plug_resp_free(&stResp);
+
+    /* 2) 敏感帧 u8Flag == DM_FRAME_F_SENSITIVE(0x04)（小包栈路径） */
+    memset(&stReq, 0, sizeof(stReq));
+    stReq.u16OpID = TEST_B_OP_FLAG_ECHO;
+    stReq.pvReq = "secret_api_key";
+    stReq.uReqLen = 14u;
+    stReq.u8Flag = (uint8)DM_FRAME_F_SENSITIVE;
+    memset(&stResp, 0, sizeof(stResp));
+    TEST_CHECK(DM_PLUG_OK == dm_plug_client_request(pstCli, &stReq, &stResp));
+    TEST_CHECK((0 == stResp.iStatus) && (3u == stResp.uLen) &&
+               ((uint8)DM_FRAME_F_SENSITIVE == stResp.pu8Body[0]) && ('s' == stResp.pu8Body[1]) &&
+               ('y' == stResp.pu8Body[2]));
+    dm_plug_resp_free(&stResp);
+
+    /* 3) 大包敏感帧（> 4096B 堆路径，覆盖异步写完成回调擦零与释放） */
+    if (0 != bLarge)
+    {
+      uint8 au8Big[5000];
+      memset(au8Big, 'K', sizeof(au8Big));
+      au8Big[0] = 'A';
+      au8Big[sizeof(au8Big) - 1u] = 'Z';
+      memset(&stReq, 0, sizeof(stReq));
+      stReq.u16OpID = TEST_B_OP_FLAG_ECHO;
+      stReq.pvReq = au8Big;
+      stReq.uReqLen = sizeof(au8Big);
+      stReq.u8Flag = (uint8)DM_FRAME_F_SENSITIVE;
+      memset(&stResp, 0, sizeof(stResp));
+      TEST_CHECK(DM_PLUG_OK == dm_plug_client_request(pstCli, &stReq, &stResp));
+      TEST_CHECK((0 == stResp.iStatus) && (3u == stResp.uLen) &&
+                 ((uint8)DM_FRAME_F_SENSITIVE == stResp.pu8Body[0]) && ('A' == stResp.pu8Body[1]) &&
+                 ('Z' == stResp.pu8Body[2]));
+      dm_plug_resp_free(&stResp);
+    }
+
+    /* 4) 非法 flag 必须在客户端入口直接拒收 */
+    memset(&stReq, 0, sizeof(stReq));
+    stReq.u16OpID = TEST_B_OP_FLAG_ECHO;
+    stReq.u8Flag = (uint8)DM_FRAME_F_ENCRYPT;
+    memset(&stResp, 0, sizeof(stResp));
+    TEST_CHECK(DM_PLUG_ERR_ARG == dm_plug_client_request(pstCli, &stReq, &stResp));
+    dm_plug_resp_free(&stResp);
+
+    dm_plug_client_close(pstCli);
+  }
+  return;
+}
+
 static void test_tier_b_four_protos_and_bg_thread(void)
 {
   char acTmp[256] = {0};
@@ -697,9 +821,25 @@ static void test_tier_b_four_protos_and_bg_thread(void)
   TEST_CHECK(DM_SUCCESS == g_stSrv.iInitRc);
 
   /* 1) 单线程模式四协议验证：TCP / UDP / IPC / TLS(mTLS + 错证拒收) */
+#ifdef DM_ENABLE_PROTO_TCP
   test__echo_one_proto(DM_PLUG_PROTO_TCP, "127.0.0.1", TEST_B_PORT, NULL, "hello_tcp");
+#endif
+#ifdef DM_ENABLE_PROTO_UDP
   test__echo_one_proto(DM_PLUG_PROTO_UDP, "127.0.0.1", TEST_B_PORT, NULL, "hello_udp");
+#endif
+#ifdef DM_ENABLE_PROTO_IPC
   test__echo_one_proto(DM_PLUG_PROTO_IPC, g_stSrv.acIpcPath, 0u, NULL, "hello_ipc");
+#endif
+  /* 1.5) u8Flag 真实线缆透传验证（IPC + TCP 含 >4KB 堆路径 + UDP） */
+#ifdef DM_ENABLE_PROTO_IPC
+  test__flag_one_proto(DM_PLUG_PROTO_IPC, g_stSrv.acIpcPath, 0u, 1);
+#endif
+#ifdef DM_ENABLE_PROTO_TCP
+  test__flag_one_proto(DM_PLUG_PROTO_TCP, "127.0.0.1", TEST_B_PORT, 1);
+#endif
+#ifdef DM_ENABLE_PROTO_UDP
+  test__flag_one_proto(DM_PLUG_PROTO_UDP, "127.0.0.1", TEST_B_PORT, 0);
+#endif
 #ifdef DM_ENABLE_TLS
   {
     dm_plug_tls_opt_st stTls;
@@ -744,9 +884,15 @@ static void test_tier_b_four_protos_and_bg_thread(void)
   memset(&stBg, 0, sizeof(stBg));
   (void)dm_mutex_init(&stBg.stLock);
   memset(&stOpt, 0, sizeof(stOpt));
+#ifdef DM_ENABLE_PROTO_TCP
   stOpt.u16Proto = DM_PLUG_PROTO_TCP;
   stOpt.pcHost = "127.0.0.1";
   stOpt.u16Port = TEST_B_PORT;
+#else
+  stOpt.u16Proto = DM_PLUG_PROTO_IPC;
+  stOpt.pcHost = g_stSrv.acIpcPath;
+  stOpt.u16Port = 0u;
+#endif
   stOpt.bBgThread = 1;
   stOpt.pfOnNotify = test__bg_on_notify;
   stOpt.pfOnReq = test__bg_on_req;
@@ -766,6 +912,19 @@ static void test_tier_b_four_protos_and_bg_thread(void)
     memset(&stResp, 0, sizeof(stResp));
     TEST_CHECK(DM_PLUG_OK == dm_plug_client_request(pstCli, &stReq, &stResp));
     TEST_CHECK((0 == stResp.iStatus) && (6u == stResp.uLen));
+    dm_plug_resp_free(&stResp);
+
+    /* 后台线程模式下也验证 DM_FRAME_F_SENSITIVE 透传 */
+    memset(&stReq, 0, sizeof(stReq));
+    stReq.u16OpID = TEST_B_OP_FLAG_ECHO;
+    stReq.pvReq = "bg_secret";
+    stReq.uReqLen = 9u;
+    stReq.u8Flag = (uint8)DM_FRAME_F_SENSITIVE;
+    memset(&stResp, 0, sizeof(stResp));
+    TEST_CHECK(DM_PLUG_OK == dm_plug_client_request(pstCli, &stReq, &stResp));
+    TEST_CHECK((0 == stResp.iStatus) && (3u == stResp.uLen) &&
+               ((uint8)DM_FRAME_F_SENSITIVE == stResp.pu8Body[0]) && ('b' == stResp.pu8Body[1]) &&
+               ('t' == stResp.pu8Body[2]));
     dm_plug_resp_free(&stResp);
 
     /* 触发服务端发反向 REQ */
@@ -879,6 +1038,7 @@ static void test_tier_b_four_protos_and_bg_thread(void)
   test__rmdir_rf(acDir);
   return;
 }
+#endif /* DM_ENABLE_PROTO_TCP || DM_ENABLE_PROTO_IPC */
 
 /* ==================== P1-4 回归：UDP 杂散包与畸形包过滤 ==================== */
 
@@ -1042,8 +1202,30 @@ int main(void)
   dm_mem_tag_init();
   printf("==== plug tests (Wave 2 Tier A + Tier B) ====\n");
   test_tier_a_protocol();
+#if defined(DM_ENABLE_PROTO_TCP) || defined(DM_ENABLE_PROTO_IPC)
   test_tier_b_four_protos_and_bg_thread();
+#endif
   test_udp_stray_and_malformed_filter();
+  {
+    static const int s_aiLinkTags[] = {
+        DM_MEM_TAG_LINK_CALLBACK, DM_MEM_TAG_LINK_CONN, DM_MEM_TAG_LINK_SESSION,
+        DM_MEM_TAG_LINK_FRAME,    DM_MEM_TAG_LINK_TX,   DM_MEM_TAG_LINK_RX,
+    };
+    size_t uI = 0u;
+    uint64 u64Live = 0u;
+    for (uI = 0u; uI < (sizeof(s_aiLinkTags) / sizeof(s_aiLinkTags[0])); uI++)
+    {
+      dm_mem_tag_stat_st stS;
+      memset(&stS, 0, sizeof(stS));
+      dm_mem_tag_stat(s_aiLinkTags[uI], &stS);
+      u64Live += stS.u64LiveBlocks;
+    }
+    if (0u != u64Live)
+    {
+      dm_mem_dump();
+    }
+    TEST_CHECK(0u == u64Live);
+  }
   TEST_CHECK(0u == dm_mem_bad_free_count());
   printf("==== %d passed, %d failed ====\n", g_iPass, g_iFail);
   return (g_iFail > 0) ? 1 : 0;

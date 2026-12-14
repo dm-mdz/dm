@@ -110,7 +110,7 @@ static void dm__tcp_on_read(dm_in dm_stream_st *pstStream, dm_in ssize_t iNRead,
     {
       if (DM_LINK_ERR_WIRE == iRc)
       {
-        dm__link_wire_err_inc();
+        dm_link_wire_err_inc();
       }
       dm__tcp_close_conn_inner(pstConn, iRc);
     }
