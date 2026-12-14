@@ -185,7 +185,7 @@ static int dm__db_apply_pragmas(dm_in sqlite3 *pstConn)
   return DM_OK;
 }
 
-static dm_async_st *dm__db_async_alloc(void)
+static dm__db_async_slot_st *dm__db_async_alloc(void)
 {
   uint32 u32I = 0u;
 
@@ -195,7 +195,7 @@ static dm_async_st *dm__db_async_alloc(void)
     {
       g_astDbAsyncPool[u32I].bInUse = DM_TRUE;
       memset(&g_astDbAsyncPool[u32I].stHandle, 0, sizeof(g_astDbAsyncPool[u32I].stHandle));
-      return &g_astDbAsyncPool[u32I].stHandle;
+      return &g_astDbAsyncPool[u32I];
     }
   }
   return NULL;
@@ -372,15 +372,15 @@ static int dm__db_start_worker(void)
     dm_mutex_destroy(&g_stDbMgr.stLock);
     return DM_IO;
   }
-  pstAsync = dm__db_async_alloc();
-  if (NULL == pstAsync)
+  pstSlot = dm__db_async_alloc();
+  if (NULL == pstSlot)
   {
     dm_cond_destroy(&g_stDbMgr.stReadyCond);
     dm_cond_destroy(&g_stDbMgr.stCond);
     dm_mutex_destroy(&g_stDbMgr.stLock);
     return DM_BUSY;
   }
-  pstSlot = (dm__db_async_slot_st *)(void *)pstAsync;
+  pstAsync = &pstSlot->stHandle;
   if (DM_OK != dm_async_init(dm_default_loop(), pstAsync, dm__db_on_done_async))
   {
     pstSlot->bInUse = DM_FALSE;

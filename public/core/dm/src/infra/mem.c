@@ -921,7 +921,7 @@ void dm_mem_dump(void)
       fprintf(stderr,
               "  [%4uB] pages=%u (empty=%u) | active=%llu/%llu | os_alloc=%llu os_free=%llu\n",
               g_au32ClsCap[i], pgs, emp, (unsigned long long)act,
-              (unsigned long long)((uint64)pgs * per), (unsigned long long)osa,
+              ((unsigned long long)pgs * (unsigned long long)per), (unsigned long long)osa,
               (unsigned long long)osf);
     }
   }

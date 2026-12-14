@@ -568,6 +568,7 @@ typedef struct test_async_ctx
   int iSig;
   int iExitCalls;
   const char *pcStopNeedle;
+  dm_pty_st *pstPty;
 } test_async_ctx_st;
 
 static void test__async_on_out(dm_in const uint8 *pu8Data, dm_in uint32 u32Len, dm_io void *pvUser)
@@ -580,6 +581,20 @@ static void test__async_on_out(dm_in const uint8 *pu8Data, dm_in uint32 u32Len, 
   {
     return;
   }
+#if defined(_WIN32)
+  if ((NULL != pstCtx->pstPty) && (u32Len >= 4u))
+  {
+    uint32 u32I = 0u;
+    for (u32I = 0u; (u32I + 4u) <= u32Len; u32I++)
+    {
+      if ((0x1Bu == pu8Data[u32I]) && ('[' == pu8Data[u32I + 1u]) && ('6' == pu8Data[u32I + 2u]) &&
+          ('n' == pu8Data[u32I + 3u]))
+      {
+        (void)dm_pty_write(pstCtx->pstPty, "\x1b[1;1R", 6u);
+      }
+    }
+  }
+#endif
   if (pstCtx->uLen + 1u < sizeof(pstCtx->acBuf))
   {
     uAvail = sizeof(pstCtx->acBuf) - 1u - pstCtx->uLen;
@@ -734,6 +749,138 @@ static void test__case_async_tree_kill_and_start_ms(void)
 
 /* ============================ TC-DM-005 ============================ */
 
+static void test__sanitize_slice(dm_in const char *pcSrc, dm_in size_t uLen, dm_out char *pcDst)
+{
+  size_t uIdx = 0u;
+
+  for (uIdx = 0u; uIdx < uLen; uIdx++)
+  {
+    unsigned char u8Ch = (unsigned char)pcSrc[uIdx];
+    if ((u8Ch >= 0x20u) && (u8Ch < 0x7Fu))
+    {
+      pcDst[uIdx] = (char)u8Ch;
+    }
+    else
+    {
+      pcDst[uIdx] = '.';
+    }
+  }
+  pcDst[uLen] = '\0';
+  return;
+}
+
+static void test__dump_pty_diag(dm_in const char *pcTag, dm_in const test_async_ctx_st *pstCtx)
+{
+  char acHead[97];
+  char acTail[97];
+  size_t uHeadLen = (pstCtx->uLen < 96u) ? pstCtx->uLen : 96u;
+
+  test__sanitize_slice(pstCtx->acBuf, uHeadLen, acHead);
+  if (pstCtx->uLen > 96u)
+  {
+    test__sanitize_slice(pstCtx->acBuf + (pstCtx->uLen - 96u), 96u, acTail);
+    printf("   DIAG %s: len=%zu head=[%s] tail=[%s]\n", pcTag, pstCtx->uLen, acHead, acTail);
+  }
+  else
+  {
+    printf("   DIAG %s: len=%zu buf=[%s]\n", pcTag, pstCtx->uLen, acHead);
+  }
+  return;
+}
+
+static void test__pty_verify_io(dm_io dm_pty_st *pstPty, dm_io test_async_ctx_st *pstCtx)
+{
+  uint8 u8CtrlC = 0x03u;
+#if defined(_WIN32)
+  const char *pcSizeCmd =
+      "$s=$Host.UI.RawUI.WindowSize; Write-Output (\"$($s.Height) $($s.Width)\")\r\n";
+  const char *pcSleepCmd = "Write-Output (\"__DM_\" + \"SLEEP_GO__\"); Start-Sleep -Seconds 30\r\n";
+  const char *pcOkCmd = "Write-Output (\"__DM_\" + \"CTRLC_OK__\")\r\n";
+  const char *pcPrompt = NULL;
+
+  /* 等待冷启动的 PowerShell 完成 PSReadLine 初始化并打印提示符 */
+  pstCtx->pcStopNeedle = "PS ";
+  test__run_loop_until(15000u);
+  pcPrompt = strstr(pstCtx->acBuf, "PS ");
+  if ((NULL != pcPrompt) && (NULL == strchr(pcPrompt, '>')))
+  {
+    pstCtx->pcStopNeedle = ">";
+    test__run_loop_until(2000u);
+  }
+  else if ((NULL == pcPrompt) && (NULL == strchr(pstCtx->acBuf, '>')))
+  {
+    test__dump_pty_diag("win_prompt_timeout", pstCtx);
+  }
+
+  /* 查询窗口行列数 = "40 132" */
+  pstCtx->uLen = 0u;
+  pstCtx->acBuf[0] = '\0';
+  pstCtx->pcStopNeedle = "40 132";
+  TEST_CHECK(DM_OK == dm_pty_write(pstPty, pcSizeCmd, (uint32)strlen(pcSizeCmd)));
+  test__run_loop_until(15000u);
+  if (NULL == strstr(pstCtx->acBuf, "40 132"))
+  {
+    test__dump_pty_diag("win_size", pstCtx);
+  }
+  TEST_CHECK(NULL != strstr(pstCtx->acBuf, "40 132"));
+
+  /* 确认 Start-Sleep 启动后再发送 0x03 (Ctrl+C) 中断前景命令 */
+  pstCtx->uLen = 0u;
+  pstCtx->acBuf[0] = '\0';
+  pstCtx->pcStopNeedle = "__DM_SLEEP_GO__";
+  TEST_CHECK(DM_OK == dm_pty_write(pstPty, pcSleepCmd, (uint32)strlen(pcSleepCmd)));
+  test__run_loop_until(10000u);
+  pstCtx->pcStopNeedle = NULL;
+  test__run_loop_until(200u);
+
+  TEST_CHECK(DM_OK == dm_pty_write(pstPty, &u8CtrlC, 1u));
+  test__run_loop_until(300u);
+
+  pstCtx->uLen = 0u;
+  pstCtx->acBuf[0] = '\0';
+  pstCtx->pcStopNeedle = "__DM_CTRLC_OK__";
+  TEST_CHECK(DM_OK == dm_pty_write(pstPty, pcOkCmd, (uint32)strlen(pcOkCmd)));
+  test__run_loop_until(10000u);
+  if (NULL == strstr(pstCtx->acBuf, "__DM_CTRLC_OK__"))
+  {
+    test__dump_pty_diag("win_ctrlc", pstCtx);
+  }
+  TEST_CHECK(NULL != strstr(pstCtx->acBuf, "__DM_CTRLC_OK__"));
+#else
+  /* 等登录 Shell 就绪后查询窗口行列数 = "40 132" */
+  pstCtx->pcStopNeedle = "40 132";
+  TEST_CHECK(DM_OK == dm_pty_write(pstPty, "stty size\n", 10u));
+  test__run_loop_until(6000u);
+  if (NULL == strstr(pstCtx->acBuf, "40 132"))
+  {
+    test__dump_pty_diag("posix_size", pstCtx);
+  }
+  TEST_CHECK(NULL != strstr(pstCtx->acBuf, "40 132"));
+
+  /* 写入长跑 sleep 后发送 0x03 (Ctrl+C) 中断前景命令 */
+  pstCtx->uLen = 0u;
+  pstCtx->acBuf[0] = '\0';
+  pstCtx->pcStopNeedle = NULL;
+  TEST_CHECK(DM_OK == dm_pty_write(pstPty, "sleep 30\n", 9u));
+  test__run_loop_until(300u);
+
+  TEST_CHECK(DM_OK == dm_pty_write(pstPty, &u8CtrlC, 1u));
+  test__run_loop_until(200u);
+
+  pstCtx->uLen = 0u;
+  pstCtx->acBuf[0] = '\0';
+  pstCtx->pcStopNeedle = "__DM_CTRLC_OK__";
+  TEST_CHECK(DM_OK == dm_pty_write(pstPty, "echo __DM_CTRLC_OK__\n", 21u));
+  test__run_loop_until(5000u);
+  if (NULL == strstr(pstCtx->acBuf, "__DM_CTRLC_OK__"))
+  {
+    test__dump_pty_diag("posix_ctrlc", pstCtx);
+  }
+  TEST_CHECK(NULL != strstr(pstCtx->acBuf, "__DM_CTRLC_OK__"));
+#endif
+  return;
+}
+
 static void test__case_005_pty_ctrlc_resize_and_start_ms(void)
 {
   dm_pty_opt_st stOpt;
@@ -741,7 +888,6 @@ static void test__case_005_pty_ctrlc_resize_and_start_ms(void)
   test_async_ctx_st stCtx;
   int iPtyPid = 0;
   uint64 u64StartMs = 0u;
-  uint8 u8CtrlC = 0x03u;
 
   TEST_CASE("TC-DM-005 pty_ctrlc_resize_and_start_ms");
 
@@ -755,6 +901,7 @@ static void test__case_005_pty_ctrlc_resize_and_start_ms(void)
   {
     return;
   }
+  stCtx.pstPty = pstPty;
 
   iPtyPid = dm_pty_pid(pstPty);
   TEST_CHECK(iPtyPid > 0);
@@ -767,50 +914,14 @@ static void test__case_005_pty_ctrlc_resize_and_start_ms(void)
   /* 合法 resize 到 132x40 */
   TEST_CHECK(DM_OK == dm_pty_resize(pstPty, 132u, 40u));
 
-  /* 等登录 Shell 就绪后查询窗口行列数 = "40 132" */
-  stCtx.pcStopNeedle = "40 132";
-#if defined(_WIN32)
-  {
-    const char *pcSizeCmd =
-        "$s=$Host.UI.RawUI.WindowSize; Write-Output (\"$($s.Height) $($s.Width)\")\r\n";
-    TEST_CHECK(DM_OK == dm_pty_write(pstPty, pcSizeCmd, (uint32)strlen(pcSizeCmd)));
-  }
-#else
-  TEST_CHECK(DM_OK == dm_pty_write(pstPty, "stty size\n", 10u));
-#endif
-  test__run_loop_until(6000u);
-  TEST_CHECK(NULL != strstr(stCtx.acBuf, "40 132"));
-
-  /* 写入长跑 sleep 后发送 0x03 (Ctrl+C) 中断前景命令 */
-  stCtx.uLen = 0u;
-  stCtx.acBuf[0] = '\0';
-  stCtx.pcStopNeedle = NULL;
-#if defined(_WIN32)
-  TEST_CHECK(DM_OK == dm_pty_write(pstPty, "Start-Sleep -Seconds 30\r\n", 25u));
-#else
-  TEST_CHECK(DM_OK == dm_pty_write(pstPty, "sleep 30\n", 9u));
-#endif
-  test__run_loop_until(300u);
-
-  TEST_CHECK(DM_OK == dm_pty_write(pstPty, &u8CtrlC, 1u));
-  test__run_loop_until(200u);
-
-  stCtx.uLen = 0u;
-  stCtx.acBuf[0] = '\0';
-  stCtx.pcStopNeedle = "__DM_CTRLC_OK__";
-#if defined(_WIN32)
-  TEST_CHECK(DM_OK == dm_pty_write(pstPty, "echo __DM_CTRLC_OK__\r\n", 22u));
-#else
-  TEST_CHECK(DM_OK == dm_pty_write(pstPty, "echo __DM_CTRLC_OK__\n", 21u));
-#endif
-  test__run_loop_until(5000u);
-  TEST_CHECK(NULL != strstr(stCtx.acBuf, "__DM_CTRLC_OK__"));
+  test__pty_verify_io(pstPty, &stCtx);
 
   /* 查询 PTY Shell 启动毫秒戳 */
   TEST_CHECK(DM_OK == dm_proc_start_ms(iPtyPid, &u64StartMs));
   TEST_CHECK(u64StartMs > 0u);
 
   /* 关闭 PTY，强杀残留进程树并确认已死 */
+  stCtx.pstPty = NULL;
   TEST_CHECK(DM_OK == dm_pty_close(pstPty));
   pstPty = NULL;
   TEST_CHECK(DM_FALSE == dm_proc_is_alive(iPtyPid));
