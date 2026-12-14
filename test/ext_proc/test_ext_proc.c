@@ -793,9 +793,9 @@ static void test__pty_verify_io(dm_io dm_pty_st *pstPty, dm_io test_async_ctx_st
   uint8 u8CtrlC = 0x03u;
 #if defined(_WIN32)
   const char *pcSizeCmd =
-      "$s=$Host.UI.RawUI.WindowSize; Write-Output (\"$($s.Height) $($s.Width)\")\r\n";
-  const char *pcSleepCmd = "Write-Output (\"__DM_\" + \"SLEEP_GO__\"); Start-Sleep -Seconds 30\r\n";
-  const char *pcOkCmd = "Write-Output (\"__DM_\" + \"CTRLC_OK__\")\r\n";
+      "$s=$Host.UI.RawUI.WindowSize; Write-Output (\"$($s.Height) $($s.Width)\")\r";
+  const char *pcSleepCmd = "Write-Output (\"__DM_\" + \"SLEEP_GO__\"); Start-Sleep -Seconds 30\r";
+  const char *pcOkCmd = "Write-Output (\"__DM_\" + \"CTRLC_OK__\")\r";
   const char *pcPrompt = NULL;
 
   /* 等待冷启动的 PowerShell 完成 PSReadLine 初始化并打印提示符 */
