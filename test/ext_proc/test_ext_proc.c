@@ -793,10 +793,15 @@ static void test__pty_verify_io(dm_io dm_pty_st *pstPty, dm_io test_async_ctx_st
   uint8 u8CtrlC = 0x03u;
 #if defined(_WIN32)
   const char *pcSizeCmd =
-      "$s=$Host.UI.RawUI.WindowSize; Write-Output (\"$($s.Height) $($s.Width)\")\r";
-  const char *pcSleepCmd = "Write-Output (\"__DM_\" + \"SLEEP_GO__\"); Start-Sleep -Seconds 30\r";
-  const char *pcOkCmd = "Write-Output (\"__DM_\" + \"CTRLC_OK__\")\r";
+      "$s=$Host.UI.RawUI.WindowSize; [Console]::WriteLine(\"$($s.Height) $($s.Width)\")\r";
+  char acSleepCmd[1280];
+  const char *pcOkCmd = "[Console]::WriteLine(\"__DM_\" + \"CTRLC_OK__\")\r";
   const char *pcPrompt = NULL;
+
+  (void)snprintf(
+      acSleepCmd, sizeof(acSleepCmd),
+      "[Console]::WriteLine(\"__DM_\" + \"SLEEP_GO__\"); & '%s' --helper=sleep_silent 30000\r",
+      g_acSelfExe);
 
   /* 等待冷启动的 PowerShell 完成 PSReadLine 初始化并打印提示符 */
   pstCtx->pcStopNeedle = "PS ";
@@ -811,6 +816,8 @@ static void test__pty_verify_io(dm_io dm_pty_st *pstPty, dm_io test_async_ctx_st
   {
     test__dump_pty_diag("win_prompt_timeout", pstCtx);
   }
+  pstCtx->pcStopNeedle = NULL;
+  test__run_loop_until(200u);
 
   /* 查询窗口行列数 = "40 132" */
   pstCtx->uLen = 0u;
@@ -824,12 +831,16 @@ static void test__pty_verify_io(dm_io dm_pty_st *pstPty, dm_io test_async_ctx_st
   }
   TEST_CHECK(NULL != strstr(pstCtx->acBuf, "40 132"));
 
-  /* 确认 Start-Sleep 启动后再发送 0x03 (Ctrl+C) 中断前景命令 */
+  /* 确认 sleep_silent 子进程启动后再发送 0x03 (Ctrl+C) 中断前景命令 */
   pstCtx->uLen = 0u;
   pstCtx->acBuf[0] = '\0';
   pstCtx->pcStopNeedle = "__DM_SLEEP_GO__";
-  TEST_CHECK(DM_OK == dm_pty_write(pstPty, pcSleepCmd, (uint32)strlen(pcSleepCmd)));
+  TEST_CHECK(DM_OK == dm_pty_write(pstPty, acSleepCmd, (uint32)strlen(acSleepCmd)));
   test__run_loop_until(10000u);
+  if (NULL == strstr(pstCtx->acBuf, "__DM_SLEEP_GO__"))
+  {
+    test__dump_pty_diag("win_sleep_go", pstCtx);
+  }
   pstCtx->pcStopNeedle = NULL;
   test__run_loop_until(200u);
 
