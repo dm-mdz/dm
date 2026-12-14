@@ -5,9 +5,6 @@
  ******************************************************************************
  */
 
-#if defined(__linux__) && !defined(_GNU_SOURCE)
-#define _GNU_SOURCE
-#endif
 #define DM_LOG_MOD "proc_plat"
 #include "posix_common.h"
 #include <dm/proc_ext.h>

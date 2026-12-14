@@ -268,8 +268,22 @@ static void dm__ws_base64_encode20(dm_in const uint8 au8In[DM__WS_SHA1_DIGEST_LE
 
     acOut[uOut++] = s_acB64[(u32Tri >> 18u) & 0x3Fu];
     acOut[uOut++] = s_acB64[(u32Tri >> 12u) & 0x3Fu];
-    acOut[uOut++] = ((uIn + 1u) < DM__WS_SHA1_DIGEST_LEN) ? s_acB64[(u32Tri >> 6u) & 0x3Fu] : '=';
-    acOut[uOut++] = ((uIn + 2u) < DM__WS_SHA1_DIGEST_LEN) ? s_acB64[u32Tri & 0x3Fu] : '=';
+    if ((uIn + 1u) < DM__WS_SHA1_DIGEST_LEN)
+    {
+      acOut[uOut++] = s_acB64[(u32Tri >> 6u) & 0x3Fu];
+    }
+    else
+    {
+      acOut[uOut++] = '=';
+    }
+    if ((uIn + 2u) < DM__WS_SHA1_DIGEST_LEN)
+    {
+      acOut[uOut++] = s_acB64[u32Tri & 0x3Fu];
+    }
+    else
+    {
+      acOut[uOut++] = '=';
+    }
     uIn += 3u;
   }
   acOut[uOut] = '\0';
