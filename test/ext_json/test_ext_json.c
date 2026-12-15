@@ -57,7 +57,7 @@ static void test_tc_dm_020_json_limits_strict_int64(void)
   static const char s_acPayload[] =
       "{\"id\":9007199254740993,\"neg\":-9007199254740993,"
       "\"ts\":1764820800123,\"ok\":true,\"pi\":3.5,\"nested\":{\"k\":\"v\"}}";
-  static const char s_acBadUtf8[] = {'{', '"', 'a', '"', ':', '"', (char)0xFF, '"', '}', '\0'};
+  static const char s_acBadUtf8[] = {'{', '"', 'a', '"', ':', '"', '\xFF', '"', '}', '\0'};
   size_t uBigLen = DM_JSON_DEFAULT_MAX_BYTES + 1u;
   char *pcBig = NULL;
   dm_json_doc_t *pstDoc = NULL;

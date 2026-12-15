@@ -60,6 +60,8 @@ GEN_ADAPTER_FILES = frozenset((
 FORMAT_GLOBS = [
     "public/core/dm/*.c", "public/core/dm/*.h",
     "public/core/mbedtls_user_config.h",
+    "public/core/threading_alt.h",
+    "public/core/mbedtls_win_lock.c",
     "public/ext/*.c", "public/ext/*.h",
     "public/plug/*.c", "public/plug/*.h",
     "src/*.c", "src/*.h",
@@ -353,7 +355,11 @@ def check_lf_eol(bases=None, root=None):
             os.path.join(root, "test"),
         )
     bad = []
-    extra = [os.path.join(root, "public", "core", "mbedtls_user_config.h")]
+    extra = [
+        os.path.join(root, "public", "core", "mbedtls_user_config.h"),
+        os.path.join(root, "public", "core", "threading_alt.h"),
+        os.path.join(root, "public", "core", "mbedtls_win_lock.c"),
+    ]
     paths = []
     for base in bases:
         paths.extend(our_files(base, exts=(".c", ".h"), skip_gen=False, root=root))
@@ -382,7 +388,11 @@ def check_file_banners(bases=None, root=None):
             os.path.join(root, "test"),
         )
     bad = []
-    extra = [os.path.join(root, "public", "core", "mbedtls_user_config.h")]
+    extra = [
+        os.path.join(root, "public", "core", "mbedtls_user_config.h"),
+        os.path.join(root, "public", "core", "threading_alt.h"),
+        os.path.join(root, "public", "core", "mbedtls_win_lock.c"),
+    ]
     paths = []
     for base in bases:
         paths.extend(our_files(base, exts=(".c", ".h"), skip_gen=True, root=root))
@@ -1172,17 +1182,17 @@ def check_layers(root=ROOT):
     cmddm_dir = os.path.join(root, "public", "plug", "cmddm")
     app_src = os.path.join(root, "src")
 
-    # 0) adapter/: 禁止包含 infra / service / link / scenario / dm/{mem,log,tlv,list,hash,rbtree,frame,flock,sha256,fs_util,link,link_ipc,link_tls,gather,sys_proto,mod}.h / plug / src
+    # 0) adapter/: 禁止包含 infra / service / link / scenario / dm/{mem,log,tlv,list,hash,rbtree,frame,flock,sha256,fs_util,diag,link,link_ipc,link_tls,gather,sys_proto,mod}.h / plug / src
     adapter_target_forbid = re.compile(
         r"(?:^|/)(?:infra|service|link|scenario|plug|dm_plug|cmddm)/"
-        r"|(?:^|/)dm/(?:mem|log|tlv|list|hash|rbtree|frame|flock|sha256|fs_util|link|link_ipc|link_tls|gather|sys_proto|mod)\.h$"
+        r"|(?:^|/)dm/(?:mem|log|tlv|list|hash|rbtree|frame|flock|sha256|fs_util|diag|link|link_ipc|link_tls|gather|sys_proto|mod)\.h$"
         r"|(?:^|/)(?:plug|plug_client|cmddm|cmddm_internal)\.h$"
         r"|^(?:\.\./)*src/"
     )
     adapter_resolved_forbid = re.compile(
         r"^(?:src|public/plug)/"
         r"|^public/core/dm/src/(?:infra|service|link|scenario)/"
-        r"|^public/core/dm/include/dm/(?:mem|log|tlv|list|hash|rbtree|frame|flock|sha256|fs_util|link|link_ipc|link_tls|gather|sys_proto|mod)\.h$"
+        r"|^public/core/dm/include/dm/(?:mem|log|tlv|list|hash|rbtree|frame|flock|sha256|fs_util|diag|link|link_ipc|link_tls|gather|sys_proto|mod)\.h$"
     )
     for path in our_files(os.path.join(dm_src, "adapter"), skip_gen=False, root=root):
         rpath = rel(path, root=root)
@@ -1338,6 +1348,7 @@ def check_layers(root=ROOT):
         "public/core/dm/include/dm/flock.h",
         "public/core/dm/include/dm/sha256.h",
         "public/core/dm/include/dm/fs_util.h",
+        "public/core/dm/include/dm/diag.h",
         "public/core/dm/include/dm/sys_proto.h",
     ))
     for hdr in our_files(dm_inc, exts=(".h",), skip_gen=True, root=root):

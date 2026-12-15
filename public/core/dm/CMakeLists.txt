@@ -63,6 +63,9 @@ function(dm__apply_core_options tgt)
   endif()
   if(DM_ENABLE_FS_TOOLS)
     target_compile_definitions(${tgt} PRIVATE DM_ENABLE_FS_TOOLS=1)
+    if(WIN32)
+      target_link_libraries(${tgt} PRIVATE advapi32)
+    endif()
   endif()
   if(WIN32)
     target_link_libraries(${tgt} PRIVATE shell32)
@@ -102,6 +105,7 @@ add_library(dm_static STATIC ${dm_sources}
   include/dm/flock.h
   include/dm/sha256.h
   include/dm/fs_util.h
+  include/dm/diag.h
   include/dm/rbtree.h)
 target_include_directories(dm_static PUBLIC
   $<BUILD_INTERFACE:${dm_include_dir}>

@@ -582,6 +582,35 @@ static void dm__proc_tags_register(void)
   return;
 }
 
+void dm_proc_cancel_set(dm_io dm_proc_cancel_st *pstCancel)
+{
+  if (NULL == pstCancel)
+  {
+    return;
+  }
+  dm__plat_cancel_set(pstCancel);
+  return;
+}
+
+void dm_proc_cancel_reset(dm_io dm_proc_cancel_st *pstCancel)
+{
+  if (NULL == pstCancel)
+  {
+    return;
+  }
+  dm__plat_cancel_reset(pstCancel);
+  return;
+}
+
+bool_t dm_proc_cancel_is_set(dm_in const dm_proc_cancel_st *pstCancel)
+{
+  if (NULL == pstCancel)
+  {
+    return DM_FALSE;
+  }
+  return dm__plat_cancel_is_set(pstCancel);
+}
+
 int dm_proc_run_isolated(dm_in const dm_proc_opt_st *pstOpt, dm_out char *pcOut, dm_in size_t uCap,
                          dm_out size_t *puOutLen, dm_out dm_proc_res_st *pstRes)
 {
@@ -606,6 +635,15 @@ int dm_proc_run_isolated(dm_in const dm_proc_opt_st *pstOpt, dm_out char *pcOut,
   if (NULL != puOutLen)
   {
     *puOutLen = 0u;
+  }
+  if (DM_TRUE == dm_proc_cancel_is_set(pstOpt->pstCancel))
+  {
+    pstRes->bCancelled = DM_TRUE;
+    if ((NULL != pcOut) && (uCap > 0u))
+    {
+      pcOut[0] = '\0';
+    }
+    return DM_CANCELLED;
   }
 
   stEff = *pstOpt;

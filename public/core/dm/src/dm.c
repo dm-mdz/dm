@@ -44,6 +44,9 @@ typedef void (*dm__sys_shutdown_cb)(dm_in int iExitCode, dm_in uint32 u32DrainMs
 extern int dm__sys_scene_init(dm_in dm__sys_shutdown_cb pfOnShutdown);
 #endif
 extern void dm__mem_mark_custom_allocator(void);
+#if defined(_WIN32) && defined(DM_ENABLE_TLS)
+extern void dm__tls_win_lock_ensure(void);
+#endif
 
 static struct sockaddr_in g_listen_addr4;
 static struct sockaddr_in6 g_listen_addr6;
@@ -551,6 +554,9 @@ DM_API int dm_main(int argc, char **argv)
   dm_set_loop_thread();
   dm_set_init_phase(DM_TRUE);
   dm_mem_tag_init();
+#if defined(_WIN32) && defined(DM_ENABLE_TLS)
+  dm__tls_win_lock_ensure();
+#endif
   loop = dm_default_loop();
   (void)dm_hello();
 

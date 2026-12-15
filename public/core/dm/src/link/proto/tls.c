@@ -28,6 +28,10 @@
 #include <stdio.h>  /* snprintf */
 #include <string.h> /* memset / memcpy / memmove / strchr */
 
+#if defined(_WIN32)
+extern void dm__tls_win_lock_ensure(void);
+#endif
+
 #define DM__TLS_BACKLOG 128
 #define DM__TLS_KEEPALIVE_DELAY 60u
 #define DM__TLS_HS_TIMEOUT_MS 5000u
@@ -241,6 +245,9 @@ int dm_link_tls_config_set(dm_in const dm_link_tls_opt_st *pstOpt)
   }
   if (0u == g_u8PsaInited)
   {
+#if defined(_WIN32)
+    dm__tls_win_lock_ensure();
+#endif
     if (PSA_SUCCESS != psa_crypto_init())
     {
       return DM_LINK_ERR_TLS;

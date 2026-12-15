@@ -3,7 +3,7 @@
  * @file    crypto.h
  * @brief   DM 密码学基础原语（零第三方头泄露，全线程安全，无全局可变状态）。
  *          覆盖：OS CSPRNG、防 DSE 安全擦零、常时间比对、HKDF-SHA256、
- *               AES-256-GCM、Ed25519 (RFC 8032)、X25519 (RFC 7748)。
+ *               AES-256-GCM、ChaCha20-Poly1305 (RFC 8439)、Ed25519 (RFC 8032)、X25519 (RFC 7748)。
  ******************************************************************************
  */
 #ifndef DM_CRYPTO_H
@@ -23,7 +23,10 @@ extern "C"
 #define DM_CRYPTO_AES256_KEY_LEN 32u
 #define DM_CRYPTO_GCM_NONCE_LEN 12u
 #define DM_CRYPTO_GCM_TAG_LEN 16u
-#define DM_CRYPTO_ED25519_PRIV_LEN 64u /* seed(32) || pub(32)，与 Go/RFC 8032 一致 */
+#define DM_CRYPTO_CHACHAPOLY_KEY_LEN 32u   /* RFC 8439 256-bit 密钥长度 */
+#define DM_CRYPTO_CHACHAPOLY_NONCE_LEN 12u /* RFC 8439 96-bit Nonce 长度 */
+#define DM_CRYPTO_CHACHAPOLY_TAG_LEN 16u   /* RFC 8439 128-bit Poly1305 标签长度 */
+#define DM_CRYPTO_ED25519_PRIV_LEN 64u     /* seed(32) || pub(32)，与 Go/RFC 8032 一致 */
 #define DM_CRYPTO_ED25519_PUB_LEN 32u
 #define DM_CRYPTO_ED25519_SIG_LEN 64u
 #define DM_CRYPTO_X25519_KEY_LEN 32u
@@ -51,6 +54,17 @@ typedef struct dm_crypto_gcm_opt
   size_t uInputLen;      /* 输入字节数 */
 } dm_crypto_gcm_opt_st;
 
+/* ChaCha20-Poly1305 (RFC 8439) 认证加解密输入参数包（满足单函数 <= 5 参数规范） */
+typedef struct dm_crypto_chachapoly_opt
+{
+  const uint8 *pu8Key;   /* 32 字节密钥（必填） */
+  const uint8 *pu8Nonce; /* 12 字节唯一 Nonce（必填） */
+  const uint8 *pu8Aad;   /* 可选关联认证数据（可 NULL） */
+  size_t uAadLen;        /* AAD 字节数（pu8Aad==NULL 时须为 0） */
+  const uint8 *pu8Input; /* 明文（encrypt）或密文（decrypt）输入缓冲 */
+  size_t uInputLen;      /* 输入字节数（上限 2^38 - 64 字节） */
+} dm_crypto_chachapoly_opt_st;
+
 /* 从操作系统加密级随机数源读取 uLen 字节（绝不退化为弱随机） */
 int dm_crypto_random(dm_out uint8 *pu8Out, dm_in size_t uLen);
 
@@ -72,6 +86,17 @@ int dm_crypto_aes256_gcm_seal(dm_in const dm_crypto_gcm_opt_st *pstOpt, dm_out u
 int dm_crypto_aes256_gcm_open(dm_in const dm_crypto_gcm_opt_st *pstOpt,
                               dm_in const uint8 au8Tag[DM_CRYPTO_GCM_TAG_LEN],
                               dm_out uint8 *pu8Plain);
+
+/* RFC 8439 ChaCha20-Poly1305 认证加密（支持原地加密 pu8Input==pu8Cipher；同 key 下 nonce 须唯一）
+ */
+int dm_crypto_chacha20_poly1305_encrypt(dm_in const dm_crypto_chachapoly_opt_st *pstOpt,
+                                        dm_out uint8 *pu8Cipher,
+                                        dm_out uint8 au8Tag[DM_CRYPTO_CHACHAPOLY_TAG_LEN]);
+
+/* RFC 8439 ChaCha20-Poly1305 认证解密（标签不符时先安全擦零 pu8Plain 再返 DM_CRYPTO_AUTH） */
+int dm_crypto_chacha20_poly1305_decrypt(dm_in const dm_crypto_chachapoly_opt_st *pstOpt,
+                                        dm_in const uint8 au8Tag[DM_CRYPTO_CHACHAPOLY_TAG_LEN],
+                                        dm_out uint8 *pu8Plain);
 
 /* 生成 Ed25519 密钥对（RFC 8032 SHA-512；内部取 32B 真随机种子后立刻擦零栈种子） */
 int dm_crypto_ed25519_keygen(dm_out uint8 au8Priv[DM_CRYPTO_ED25519_PRIV_LEN],

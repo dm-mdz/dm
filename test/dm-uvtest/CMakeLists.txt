@@ -10,3 +10,8 @@ dm_add_test(dm-uvtest dm_uvtest main.c
   test-get-loadavg.c)
 target_include_directories(dm_uvtest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(dm_uvtest PRIVATE dm_static)
+if(MSVC)
+  target_compile_options(dm_uvtest PRIVATE /utf-8)
+elseif(UNIX AND NOT APPLE)
+  target_compile_definitions(dm_uvtest PRIVATE _GNU_SOURCE)
+endif()

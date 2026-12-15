@@ -3,7 +3,8 @@
  * @file    crypto.c
  * @brief   DM 密码学基础原语实现（全线程安全、无全局可变状态、零 OS 宏泄露）。
  *          覆盖：CSPRNG、常时间比对、HKDF-SHA256 (mbedTLS 3.6.8)、
- *               AES-256-GCM (mbedTLS 3.6.8)、Ed25519 (RFC 8032 SHA-512)、X25519 (RFC 7748)。
+ *               AES-256-GCM (mbedTLS 3.6.8)、ChaCha20-Poly1305 (RFC 8439, mbedTLS 3.6.8)、
+ *               Ed25519 (RFC 8032 SHA-512)、X25519 (RFC 7748)。
  ******************************************************************************
  */
 
@@ -11,6 +12,7 @@
 #include <dm/crypto.h>
 #include <dm.h>
 #include <dm/mem.h>
+#include <mbedtls/chachapoly.h>
 #include <mbedtls/gcm.h>
 #include <mbedtls/hkdf.h>
 #include <mbedtls/md.h>
@@ -19,8 +21,9 @@
 
 #include <string.h> /* memset */
 
-#define DM_MEM_TAG_CRYPTO DM_MEM_TAG_EXT_4      /* "ext.crypto" */
-#define DM__GCM_MAX_BYTES 0x0000000FFFFFFFE0ull /* (2^39 - 256) / 8 字节 */
+#define DM_MEM_TAG_CRYPTO DM_MEM_TAG_EXT_4             /* "ext.crypto" */
+#define DM__GCM_MAX_BYTES 0x0000000FFFFFFFE0ull        /* (2^39 - 256) / 8 字节 */
+#define DM__CHACHAPOLY_MAX_BYTES 0x0000003FFFFFFFC0ull /* (2^32 - 1) * 64 字节 */
 
 extern int dm__rand_plat_bytes(dm_out uint8 *pu8Out, dm_in size_t uLen);
 
@@ -245,6 +248,117 @@ int dm_crypto_aes256_gcm_open(dm_in const dm_crypto_gcm_opt_st *pstOpt,
       return DM_CRYPTO_AUTH;
     }
     return (MBEDTLS_ERR_GCM_BAD_INPUT == iMbRc) ? DM_INVALID : DM_FAILD;
+  }
+  return DM_OK;
+}
+
+/* ============================ RFC 8439 ChaCha20-Poly1305 (mbedTLS) ============================ */
+
+static int dm__chachapoly_validate_opt(dm_in const dm_crypto_chachapoly_opt_st *pstOpt,
+                                       dm_in const void *pvOut, dm_in const void *pvTag)
+{
+  if ((NULL == pstOpt) || (NULL == pstOpt->pu8Key) || (NULL == pstOpt->pu8Nonce) || (NULL == pvTag))
+  {
+    return DM_INVALID;
+  }
+  if ((pstOpt->uAadLen > 0u) && (NULL == pstOpt->pu8Aad))
+  {
+    return DM_INVALID;
+  }
+  if ((pstOpt->uInputLen > 0u) && ((NULL == pstOpt->pu8Input) || (NULL == pvOut)))
+  {
+    return DM_INVALID;
+  }
+  if ((uint64)pstOpt->uInputLen > DM__CHACHAPOLY_MAX_BYTES)
+  {
+    return DM_RANGE;
+  }
+  return DM_OK;
+}
+
+int dm_crypto_chacha20_poly1305_encrypt(dm_in const dm_crypto_chachapoly_opt_st *pstOpt,
+                                        dm_out uint8 *pu8Cipher,
+                                        dm_out uint8 au8Tag[DM_CRYPTO_CHACHAPOLY_TAG_LEN])
+{
+  static const uint8 s_au8DummyIn[1] = {0u};
+  uint8 au8DummyOut[1] = {0u};
+  mbedtls_chachapoly_context stCp;
+  const uint8 *pu8In = NULL;
+  const uint8 *pu8Aad = NULL;
+  uint8 *pu8Out = NULL;
+  int iRc = dm__chachapoly_validate_opt(pstOpt, pu8Cipher, au8Tag);
+  int iMbRc = 0;
+
+  if (DM_OK != iRc)
+  {
+    return iRc;
+  }
+  pu8In = (pstOpt->uInputLen > 0u) ? pstOpt->pu8Input : s_au8DummyIn;
+  pu8Aad = (pstOpt->uAadLen > 0u) ? pstOpt->pu8Aad : s_au8DummyIn;
+  pu8Out = (pstOpt->uInputLen > 0u) ? pu8Cipher : au8DummyOut;
+
+  mbedtls_chachapoly_init(&stCp);
+  iMbRc = mbedtls_chachapoly_setkey(&stCp, pstOpt->pu8Key);
+  if (0 == iMbRc)
+  {
+    iMbRc = mbedtls_chachapoly_encrypt_and_tag(&stCp, pstOpt->uInputLen, pstOpt->pu8Nonce, pu8Aad,
+                                               pstOpt->uAadLen, pu8In, pu8Out, au8Tag);
+  }
+  mbedtls_chachapoly_free(&stCp);
+  dm_crypto_zero(&stCp, sizeof(stCp));
+  if (0 != iMbRc)
+  {
+    if (pstOpt->uInputLen > 0u)
+    {
+      dm_crypto_zero(pu8Cipher, pstOpt->uInputLen);
+    }
+    dm_crypto_zero(au8Tag, DM_CRYPTO_CHACHAPOLY_TAG_LEN);
+    return (MBEDTLS_ERR_CHACHAPOLY_BAD_STATE == iMbRc) ? DM_INVALID : DM_FAILD;
+  }
+  return DM_OK;
+}
+
+int dm_crypto_chacha20_poly1305_decrypt(dm_in const dm_crypto_chachapoly_opt_st *pstOpt,
+                                        dm_in const uint8 au8Tag[DM_CRYPTO_CHACHAPOLY_TAG_LEN],
+                                        dm_out uint8 *pu8Plain)
+{
+  static const uint8 s_au8DummyIn[1] = {0u};
+  uint8 au8DummyOut[1] = {0u};
+  mbedtls_chachapoly_context stCp;
+  const uint8 *pu8In = NULL;
+  const uint8 *pu8Aad = NULL;
+  uint8 *pu8Out = NULL;
+  int iRc = dm__chachapoly_validate_opt(pstOpt, pu8Plain, au8Tag);
+  int iMbRc = 0;
+
+  if (DM_OK != iRc)
+  {
+    return iRc;
+  }
+  pu8In = (pstOpt->uInputLen > 0u) ? pstOpt->pu8Input : s_au8DummyIn;
+  pu8Aad = (pstOpt->uAadLen > 0u) ? pstOpt->pu8Aad : s_au8DummyIn;
+  pu8Out = (pstOpt->uInputLen > 0u) ? pu8Plain : au8DummyOut;
+
+  mbedtls_chachapoly_init(&stCp);
+  iMbRc = mbedtls_chachapoly_setkey(&stCp, pstOpt->pu8Key);
+  if (0 == iMbRc)
+  {
+    iMbRc = mbedtls_chachapoly_auth_decrypt(&stCp, pstOpt->uInputLen, pstOpt->pu8Nonce, pu8Aad,
+                                            pstOpt->uAadLen, au8Tag, pu8In, pu8Out);
+  }
+  mbedtls_chachapoly_free(&stCp);
+  dm_crypto_zero(&stCp, sizeof(stCp));
+  if (0 != iMbRc)
+  {
+    if (pstOpt->uInputLen > 0u)
+    {
+      dm_crypto_zero(pu8Plain, pstOpt->uInputLen);
+    }
+    if (MBEDTLS_ERR_CHACHAPOLY_AUTH_FAILED == iMbRc)
+    {
+      return DM_CRYPTO_AUTH;
+    }
+    return (MBEDTLS_ERR_CHACHAPOLY_BAD_STATE == iMbRc) ? DM_INVALID : DM_FAILD;
   }
   return DM_OK;
 }

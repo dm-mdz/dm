@@ -21,6 +21,8 @@ extern "C"
 /**
  * @brief 递归创建目录（类似 mkdir -p）；目录已存在返回 DM_OK；
  *        目标路径已存在且为普通文件时返回 DM_EXISTS。
+ *        Windows 下当 iMode 为私有权限（iMode > 0 且 (iMode & 0077) == 0，如 0700）时，
+ *        自动对新建中间目录与末级目标目录施加当前用户 owner-only 受保护 DACL（不改已有父目录）。
  * @return DM_OK 成功；DM_INVALID/DM_EXISTS/DM_PERM/DM_OVERFLOW/DM_IO 失败。
  */
 int dm_fs_mkdir_p(dm_in const char *pcDir, dm_in int iMode);
@@ -47,7 +49,8 @@ int dm_fs_read_file(dm_in const char *pcPath, dm_in size_t uMaxBytes, dm_out cha
 /**
  * @brief 原子写替换文件（同目录临时文件 -> 写满 -> fsync -> chmod -> 原子 rename 覆盖）：
  *        1. 临时文件名含 pid + dm_random 随机数，防并发撞名；
- *        2. POSIX 按 iMode 设置权限（0 走默认 0644）；
+ *        2. POSIX 按 iMode 设置权限（0 走默认 0644）；Windows 下私有模式（如 0600）在写入正文前
+ *           立即施加当前用户 owner-only 受保护 DACL，全程 0 暴露窗口；
  *        3. 任一步失败必 unlink 清理临时文件，保证原文件完好无损。
  * @return DM_OK 成功；DM_INVALID/DM_OVERFLOW/DM_PERM/DM_IO 失败。
  */

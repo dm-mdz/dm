@@ -96,7 +96,7 @@ static void test__cli_on_alloc(dm_in dm_handle_st *pstHandle, dm_in size_t uSugg
     uSuggested = 65536u;
   }
   pstBuf->base = (char *)dm_malloc(uSuggested);
-  pstBuf->len = (NULL != pstBuf->base) ? uSuggested : 0u;
+  pstBuf->len = (NULL != pstBuf->base) ? (unsigned int)uSuggested : 0u;
   return;
 }
 

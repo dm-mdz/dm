@@ -18,6 +18,9 @@ if(DM_ENABLE_FS_TOOLS)
 
   dm_add_test(dmlib test_infra_v34 test_infra_v34.c)
   target_link_libraries(test_infra_v34 PRIVATE dm_static)
+  if(WIN32)
+    target_link_libraries(test_infra_v34 PRIVATE advapi32)
+  endif()
   target_compile_definitions(test_infra_v34 PRIVATE
     FLOCK_HELPER_BIN="$<TARGET_FILE:flock_helper>")
   add_dependencies(test_infra_v34 flock_helper)

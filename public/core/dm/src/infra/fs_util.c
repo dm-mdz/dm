@@ -3,7 +3,8 @@
  * @file    fs_util.c
  * @author  MDZ
  * @version 0.1.0
- * @brief   dm 跨平台文件系统高层安全原语实现（100% 基于 Layer 1 dm_fs_* 适配层，零平台宏）。
+ * @brief   dm 跨平台文件系统高层安全原语实现（基于 Layer 1 dm_fs_* 适配层，
+ *          Windows 下为 0600/0700 私有模式提供当前用户 owner-only 受保护 SDDL DACL）。
  ******************************************************************************
  */
 
@@ -14,6 +15,18 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <sddl.h>
+#include <wchar.h>
+#include <windows.h>
+
+#define DM__FS_WIN_SDDL_MAX 256u
+#define DM__FS_WIN_TOK_BUF_BYTES 512u
+#endif
 
 #define DM__FS_PATH_MAX 1024u
 #define DM__FS_MAX_DEPTH 64u
@@ -59,16 +72,128 @@ static bool_t dm__fs_is_sep(dm_in char cCh)
   return (('/' == cCh) || ('\\' == cCh)) ? DM_TRUE : DM_FALSE;
 }
 
-static int dm__fs_mkdir_one(dm_in const char *pcDir, dm_in int iMode)
+#if defined(_WIN32)
+static bool_t dm__fs_is_private_mode(dm_in int iMode)
+{
+  return ((iMode > 0) && (0 == (iMode & 0077))) ? DM_TRUE : DM_FALSE;
+}
+
+static int dm__fs_win_utf8_to_wide(dm_in const char *pcUtf8, dm_out wchar_t *pwcOut,
+                                   dm_in size_t uCap)
+{
+  int iNeed = 0;
+
+  if ((NULL == pcUtf8) || (NULL == pwcOut) || (0u == uCap))
+  {
+    return DM_INVALID;
+  }
+  iNeed = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, pcUtf8, -1, pwcOut, (int)uCap);
+  if (iNeed <= 0)
+  {
+    return (ERROR_INSUFFICIENT_BUFFER == GetLastError()) ? DM_OVERFLOW : DM_INVALID;
+  }
+  return DM_OK;
+}
+
+static int dm__fs_win_build_private_sd(dm_in bool_t bDir, dm_out PSECURITY_DESCRIPTOR *ppSdOut)
+{
+  union
+  {
+    TOKEN_USER stUser;
+    uint8 au8Raw[DM__FS_WIN_TOK_BUF_BYTES];
+  } uTokBuf;
+  HANDLE hTok = NULL;
+  DWORD dwNeed = 0u;
+  BOOL bOk = FALSE;
+  LPWSTR pwcSid = NULL;
+  wchar_t awcSddl[DM__FS_WIN_SDDL_MAX];
+  const wchar_t *pwcFmt = (DM_TRUE == bDir) ? L"D:P(A;OICI;GA;;;%ls)" : L"D:P(A;;GA;;;%ls)";
+  int iNeed = 0;
+
+  *ppSdOut = NULL;
+  memset(&uTokBuf, 0, sizeof(uTokBuf));
+  if (0 == OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hTok))
+  {
+    return DM_PERM;
+  }
+  bOk =
+      GetTokenInformation(hTok, TokenUser, uTokBuf.au8Raw, (DWORD)sizeof(uTokBuf.au8Raw), &dwNeed);
+  (void)CloseHandle(hTok);
+  if ((0 == bOk) || (NULL == uTokBuf.stUser.User.Sid))
+  {
+    return DM_PERM;
+  }
+  if ((0 == ConvertSidToStringSidW(uTokBuf.stUser.User.Sid, &pwcSid)) || (NULL == pwcSid))
+  {
+    return DM_PERM;
+  }
+  iNeed = swprintf(awcSddl, DM__FS_WIN_SDDL_MAX, pwcFmt, pwcSid);
+  (void)LocalFree(pwcSid);
+  if ((iNeed <= 0) || ((size_t)iNeed >= DM__FS_WIN_SDDL_MAX))
+  {
+    return DM_PERM;
+  }
+  if (0 ==
+      ConvertStringSecurityDescriptorToSecurityDescriptorW(awcSddl, SDDL_REVISION_1, ppSdOut, NULL))
+  {
+    *ppSdOut = NULL;
+    return DM_PERM;
+  }
+  return DM_OK;
+}
+
+static int dm__fs_win_apply_private_sd(dm_in const char *pcPath, dm_in bool_t bDir)
+{
+  wchar_t awcPath[DM__FS_PATH_MAX];
+  PSECURITY_DESCRIPTOR pSd = NULL;
+  int iRc = DM_OK;
+  BOOL bSet = FALSE;
+  DWORD dwErr = ERROR_SUCCESS;
+
+  iRc = dm__fs_win_utf8_to_wide(pcPath, awcPath, DM__FS_PATH_MAX);
+  if (DM_OK != iRc)
+  {
+    return iRc;
+  }
+  iRc = dm__fs_win_build_private_sd(bDir, &pSd);
+  if (DM_OK != iRc)
+  {
+    return iRc;
+  }
+  bSet = SetFileSecurityW(awcPath, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                          pSd);
+  dwErr = (0 == bSet) ? GetLastError() : ERROR_SUCCESS;
+  (void)LocalFree(pSd);
+  if (0 != bSet)
+  {
+    return DM_OK;
+  }
+  if ((ERROR_INVALID_FUNCTION == dwErr) || (ERROR_NOT_SUPPORTED == dwErr))
+  {
+    return DM_OK;
+  }
+  return (ERROR_ACCESS_DENIED == dwErr) ? DM_PERM : DM_IO;
+}
+#endif /* _WIN32 */
+
+static int dm__fs_mkdir_one(dm_in const char *pcDir, dm_in int iMode, dm_out bool_t *pbCreated)
 {
   dm_fs_st stReq;
   int iRc = 0;
 
+  if (NULL != pbCreated)
+  {
+    *pbCreated = DM_FALSE;
+  }
   memset(&stReq, 0, sizeof(stReq));
   iRc = dm_fs_mkdir(NULL, &stReq, pcDir, iMode, NULL);
   dm_fs_req_cleanup(&stReq);
   if (0 == iRc)
   {
+    if (NULL != pbCreated)
+    {
+      *pbCreated = DM_TRUE;
+    }
     return DM_OK;
   }
 
@@ -97,6 +222,8 @@ int dm_fs_mkdir_p(dm_in const char *pcDir, dm_in int iMode)
   size_t uStart = 1u;
   size_t uIdx = 0u;
   int iEffMode = (iMode > 0) ? iMode : DM__FS_DEFAULT_DIR_MODE;
+  bool_t bCreated = DM_FALSE;
+  int iLeafRc = DM_OK;
 
   if ((NULL == pcDir) || ('\0' == pcDir[0]))
   {
@@ -140,7 +267,15 @@ int dm_fs_mkdir_p(dm_in const char *pcDir, dm_in int iMode)
       char cSaved = acBuf[uIdx];
       int iRc = DM_OK;
       acBuf[uIdx] = '\0';
-      iRc = dm__fs_mkdir_one(acBuf, iEffMode);
+      iRc = dm__fs_mkdir_one(acBuf, iEffMode, &bCreated);
+#if defined(_WIN32)
+      if ((DM_OK == iRc) && (DM_TRUE == bCreated) && (DM_TRUE == dm__fs_is_private_mode(iMode)))
+      {
+        iRc = dm__fs_win_apply_private_sd(acBuf, DM_TRUE);
+      }
+#else
+      (void)bCreated;
+#endif
       acBuf[uIdx] = cSaved;
       if (DM_OK != iRc)
       {
@@ -148,7 +283,20 @@ int dm_fs_mkdir_p(dm_in const char *pcDir, dm_in int iMode)
       }
     }
   }
-  return dm__fs_mkdir_one(acBuf, iEffMode);
+  iLeafRc = dm__fs_mkdir_one(acBuf, iEffMode, &bCreated);
+  if (DM_OK != iLeafRc)
+  {
+    return iLeafRc;
+  }
+#if defined(_WIN32)
+  if (DM_TRUE == dm__fs_is_private_mode(iMode))
+  {
+    return dm__fs_win_apply_private_sd(acBuf, DM_TRUE);
+  }
+#else
+  (void)bCreated;
+#endif
+  return DM_OK;
 }
 
 static bool_t dm__fs_is_dangerous_path(dm_in const char *pcPath)
@@ -656,6 +804,17 @@ int dm_fs_write_atomic(dm_in const char *pcPath, dm_in const void *pData, dm_in 
   }
   iFd = (dm_file)iRc;
   iCreated = 1;
+
+#if defined(_WIN32)
+  if (DM_TRUE == dm__fs_is_private_mode(iMode))
+  {
+    iRc = dm__fs_win_apply_private_sd(acTmp, DM_FALSE);
+    if (DM_OK != iRc)
+    {
+      goto cleanup;
+    }
+  }
+#endif
 
   iRc = dm__fs_write_all(iFd, (const uint8 *)pData, uLen);
   if (DM_OK != iRc)

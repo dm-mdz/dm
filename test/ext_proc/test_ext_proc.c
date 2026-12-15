@@ -556,6 +556,121 @@ static void test__case_004_silence_and_thread_guard(void)
   return;
 }
 
+/* ============================ TC-DM-006 ============================ */
+
+static void test__case_006_atomic_cancel(void)
+{
+  dm_proc_cancel_st stCancel = DM_PROC_CANCEL_INIT;
+  const char *apcTreeArgs[3];
+  const char *apcEnvArgs[3];
+  char acPidFile[256];
+  char acOut[256];
+  test_iso_job_st stJob;
+  dm_thread_t stTid;
+  int iGrandPid = 0;
+  uint32 u32Wait = 0u;
+  uint64 u64CancelAt = 0u;
+  uint64 u64CancelLatencyMs = 0u;
+
+  TEST_CASE("TC-DM-006 atomic_cancel_token (pre-set, mid-flight tree kill, reset reuse)");
+
+  /* 0) NULL 防护与错误码文案 */
+  dm_proc_cancel_set(NULL);
+  dm_proc_cancel_reset(NULL);
+  TEST_CHECK(DM_FALSE == dm_proc_cancel_is_set(NULL));
+  TEST_CHECK(0 == strcmp(dm_errno_str(DM_CANCELLED), "operation cancelled"));
+
+  /* 1) 启动前预置取消令牌：零子进程开销立即返回 DM_CANCELLED */
+  dm_proc_cancel_set(&stCancel);
+  TEST_CHECK(DM_TRUE == dm_proc_cancel_is_set(&stCancel));
+
+  apcEnvArgs[0] = "--helper=print_env";
+  apcEnvArgs[1] = "PATH";
+  apcEnvArgs[2] = NULL;
+  memset(&stJob, 0, sizeof(stJob));
+  memset(acOut, 0, sizeof(acOut));
+  stJob.stOpt.pcExe = g_acSelfExe;
+  stJob.stOpt.ppcArgs = apcEnvArgs;
+  stJob.stOpt.u32TimeoutMs = 10000u;
+  stJob.stOpt.pstCancel = &stCancel;
+  stJob.pcOut = acOut;
+  stJob.uCap = sizeof(acOut);
+  test__run_in_worker(&stJob);
+  TEST_CHECK(DM_CANCELLED == stJob.iRc);
+  TEST_CHECK(DM_TRUE == stJob.stRes.bCancelled);
+  TEST_CHECK(DM_FALSE == stJob.stRes.bTimedOut);
+  TEST_CHECK(DM_FALSE == stJob.stRes.bSilenceKilled);
+  TEST_CHECK(stJob.u64ElapsedMs < 100u);
+
+  /* 2) 复位令牌，子进程 + 孙进程长期睡眠，跨线程 mid-flight 取消整树强杀 */
+  dm_proc_cancel_reset(&stCancel);
+  TEST_CHECK(DM_FALSE == dm_proc_cancel_is_set(&stCancel));
+
+  test__tmpdir_path(acPidFile, sizeof(acPidFile), "tc006_cancel.pid");
+  (void)remove(acPidFile);
+
+  apcTreeArgs[0] = "--helper=tree_hold";
+  apcTreeArgs[1] = acPidFile;
+  apcTreeArgs[2] = NULL;
+  memset(&stJob, 0, sizeof(stJob));
+  memset(acOut, 0, sizeof(acOut));
+  stJob.stOpt.pcExe = g_acSelfExe;
+  stJob.stOpt.ppcArgs = apcTreeArgs;
+  stJob.stOpt.u32TimeoutMs = 30000u;
+  stJob.stOpt.pstCancel = &stCancel;
+  stJob.pcOut = acOut;
+  stJob.uCap = sizeof(acOut);
+
+  TEST_CHECK(0 == dm_thread_create(&stTid, test__iso_thread_fn, &stJob));
+  for (u32Wait = 0u; u32Wait < 200u; u32Wait++)
+  {
+    iGrandPid = test__read_pid_file(acPidFile);
+    if (iGrandPid > 0)
+    {
+      break;
+    }
+    dm_sleep(10u);
+  }
+  TEST_CHECK(iGrandPid > 0);
+  dm_sleep(50u);
+  u64CancelAt = test__now_ms();
+  dm_proc_cancel_set(&stCancel);
+  (void)dm_thread_join(&stTid);
+  u64CancelLatencyMs = test__now_ms() - u64CancelAt;
+  (void)remove(acPidFile);
+
+  TEST_CHECK(DM_CANCELLED == stJob.iRc);
+  TEST_CHECK(DM_TRUE == stJob.stRes.bCancelled);
+  TEST_CHECK(DM_FALSE == stJob.stRes.bTimedOut);
+  TEST_CHECK(DM_FALSE == stJob.stRes.bSilenceKilled);
+  TEST_CHECK(u64CancelLatencyMs < 500u);
+  for (u32Wait = 0u; (u32Wait < 30u) && (DM_TRUE == dm_proc_is_alive(iGrandPid)); u32Wait++)
+  {
+    dm_sleep(10u);
+  }
+  TEST_CHECK(DM_FALSE == dm_proc_is_alive(iGrandPid));
+
+  /* 3) reset 后复用 + pstCancel==NULL 回归 */
+  dm_proc_cancel_reset(&stCancel);
+  memset(&stJob, 0, sizeof(stJob));
+  memset(acOut, 0, sizeof(acOut));
+  stJob.stOpt.pcExe = g_acSelfExe;
+  stJob.stOpt.ppcArgs = apcEnvArgs;
+  stJob.stOpt.u32TimeoutMs = 5000u;
+  stJob.stOpt.pstCancel = &stCancel;
+  stJob.pcOut = acOut;
+  stJob.uCap = sizeof(acOut);
+  test__run_in_worker(&stJob);
+  TEST_CHECK(DM_OK == stJob.iRc);
+  TEST_CHECK(DM_FALSE == stJob.stRes.bCancelled);
+
+  stJob.stOpt.pstCancel = NULL;
+  test__run_in_worker(&stJob);
+  TEST_CHECK(DM_OK == stJob.iRc);
+  TEST_CHECK(DM_FALSE == stJob.stRes.bCancelled);
+  return;
+}
+
 /* ============================ 异步进程 + 整树强杀 + start_ms 防复用 ============================
  */
 
@@ -1108,6 +1223,10 @@ int main(int argc, char **argv)
   if ((NULL == pcCase) || (0 == strcmp(pcCase, "silence_and_thread_guard")))
   {
     test__case_004_silence_and_thread_guard();
+  }
+  if ((NULL == pcCase) || (0 == strcmp(pcCase, "atomic_cancel")))
+  {
+    test__case_006_atomic_cancel();
   }
   if ((NULL == pcCase) || (0 == strcmp(pcCase, "async_tree_kill_and_start_ms")))
   {

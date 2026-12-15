@@ -767,6 +767,122 @@ static void test__flag_one_proto(dm_in uint16 u16Proto, dm_in const char *pcHost
   return;
 }
 
+#ifdef DM_ENABLE_TLS
+#if defined(_WIN32)
+extern void dm__tls_win_lock_ensure(void);
+#endif
+#define TEST_TLS_CONC_THREADS 8u
+#define TEST_TLS_CONC_REQS 5u
+
+typedef struct test_tls_conc_ctx
+{
+  dm_barrier_t *pstBarrier;
+  const char *pcCa;
+  const char *pcCert;
+  const char *pcKey;
+  uint32 u32Tid;
+  int iOk;
+  int iFail;
+} test_tls_conc_ctx_st;
+
+static void test__tls_conc_worker(void *pvArg)
+{
+  test_tls_conc_ctx_st *pstCtx = (test_tls_conc_ctx_st *)pvArg;
+  dm_plug_client_opt_st stOpt;
+  dm_plug_tls_opt_st stTls;
+  dm_plug_client_t *pstCli = NULL;
+  int iErr = 0;
+  uint32 u32I = 0u;
+
+  (void)dm_barrier_wait(pstCtx->pstBarrier);
+#if defined(_WIN32)
+  /* 验证重复并发调用 dm__tls_win_lock_ensure() 幂等安全 */
+  dm__tls_win_lock_ensure();
+#endif
+
+  memset(&stTls, 0, sizeof(stTls));
+  stTls.pcCaPem = pstCtx->pcCa;
+  stTls.pcCertPem = pstCtx->pcCert;
+  stTls.pcKeyPem = pstCtx->pcKey;
+  stTls.pcServerName = "localhost";
+  stTls.bVerifyPeer = 1u;
+
+  memset(&stOpt, 0, sizeof(stOpt));
+  stOpt.u16Proto = DM_PLUG_PROTO_TLS;
+  stOpt.pcHost = "127.0.0.1";
+  stOpt.u16Port = TEST_B_TLS_PORT;
+  stOpt.pstTls = &stTls;
+  stOpt.bBgThread = 1;
+
+  pstCli = dm_plug_client_open(&stOpt, &iErr);
+  if ((NULL == pstCli) || (DM_PLUG_OK != iErr))
+  {
+    pstCtx->iFail++;
+    return;
+  }
+  for (u32I = 0u; u32I < TEST_TLS_CONC_REQS; u32I++)
+  {
+    char acMsg[32];
+    dm_plug_req_st stReq;
+    dm_plug_resp_st stResp;
+    int iLen =
+        snprintf(acMsg, sizeof(acMsg), "mtls_%u_%u", (unsigned)pstCtx->u32Tid, (unsigned)u32I);
+
+    memset(&stReq, 0, sizeof(stReq));
+    stReq.u16OpID = TEST_B_OP_ECHO;
+    stReq.pvReq = acMsg;
+    stReq.uReqLen = (uint32)iLen;
+    stReq.u32TimeoutMs = 5000u;
+    memset(&stResp, 0, sizeof(stResp));
+    if ((DM_PLUG_OK == dm_plug_client_request(pstCli, &stReq, &stResp)) && (0 == stResp.iStatus) &&
+        ((uint32)iLen == stResp.uLen) && (0 == memcmp(stResp.pu8Body, acMsg, (size_t)iLen)))
+    {
+      pstCtx->iOk++;
+    }
+    else
+    {
+      pstCtx->iFail++;
+    }
+    dm_plug_resp_free(&stResp);
+  }
+  dm_plug_client_close(pstCli);
+  return;
+}
+
+static void test__tls_concurrent_stress(dm_in const char *pcCa, dm_in const char *pcCert,
+                                        dm_in const char *pcKey)
+{
+  dm_barrier_t stBarrier;
+  dm_thread_t astThreads[TEST_TLS_CONC_THREADS];
+  test_tls_conc_ctx_st astCtx[TEST_TLS_CONC_THREADS];
+  uint32 u32I = 0u;
+  int iTotalOk = 0;
+  int iTotalFail = 0;
+
+  TEST_CASE("TLS concurrent stress: 8-thread barrier mTLS open/request/close (mbedTLS lock)");
+  TEST_CHECK(0 == dm_barrier_init(&stBarrier, TEST_TLS_CONC_THREADS));
+  memset(astCtx, 0, sizeof(astCtx));
+  for (u32I = 0u; u32I < TEST_TLS_CONC_THREADS; u32I++)
+  {
+    astCtx[u32I].pstBarrier = &stBarrier;
+    astCtx[u32I].pcCa = pcCa;
+    astCtx[u32I].pcCert = pcCert;
+    astCtx[u32I].pcKey = pcKey;
+    astCtx[u32I].u32Tid = u32I;
+    TEST_CHECK(0 == dm_thread_create(&astThreads[u32I], test__tls_conc_worker, &astCtx[u32I]));
+  }
+  for (u32I = 0u; u32I < TEST_TLS_CONC_THREADS; u32I++)
+  {
+    (void)dm_thread_join(&astThreads[u32I]);
+    iTotalOk += astCtx[u32I].iOk;
+    iTotalFail += astCtx[u32I].iFail;
+  }
+  dm_barrier_destroy(&stBarrier);
+  TEST_CHECK(((int)(TEST_TLS_CONC_THREADS * TEST_TLS_CONC_REQS) == iTotalOk) && (0 == iTotalFail));
+  return;
+}
+#endif
+
 static void test_tier_b_four_protos_and_bg_thread(void)
 {
   char acTmp[256] = {0};
@@ -877,6 +993,8 @@ static void test_tier_b_four_protos_and_bg_thread(void)
     {
       TEST_CHECK(DM_PLUG_OK != iErr);
     }
+
+    test__tls_concurrent_stress(g_stSrv.acCa, acCliCert, acCliKey);
   }
 #endif
 

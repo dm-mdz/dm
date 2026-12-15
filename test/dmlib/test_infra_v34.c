@@ -17,7 +17,15 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <aclapi.h>
+#include <sddl.h>
+#include <wchar.h>
+#include <windows.h>
+#else
 #include <unistd.h>
 #endif
 
@@ -925,6 +933,159 @@ static void test_fs_util_rw_and_append(dm_in const char *pcDir)
   return;
 }
 
+#if defined(_WIN32)
+static bool_t test__win_check_owner_only_dacl(dm_in const char *pcPath, dm_out bool_t *pbProtected,
+                                              dm_out DWORD *pdwAceCount)
+{
+  wchar_t awcPath[1024];
+  PSECURITY_DESCRIPTOR pSd = NULL;
+  PACL pDacl = NULL;
+  SECURITY_DESCRIPTOR_CONTROL wCtrl = 0u;
+  DWORD dwRev = 0u;
+  ACL_SIZE_INFORMATION stAclInfo;
+  HANDLE hTok = NULL;
+  union
+  {
+    TOKEN_USER stUser;
+    uint8 au8Raw[512];
+  } uTok;
+  DWORD dwNeed = 0u;
+  BOOL bTokOk = FALSE;
+  uint8 au8WorldSid[SECURITY_MAX_SID_SIZE];
+  uint8 au8UsersSid[SECURITY_MAX_SID_SIZE];
+  DWORD dwWorldLen = sizeof(au8WorldSid);
+  DWORD dwUsersLen = sizeof(au8UsersSid);
+  bool_t bOk = DM_FALSE;
+
+  *pbProtected = DM_FALSE;
+  *pdwAceCount = 0u;
+  if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, pcPath, -1, awcPath, 1024) <= 0)
+  {
+    return DM_FALSE;
+  }
+  if (ERROR_SUCCESS != GetNamedSecurityInfoW(awcPath, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                                             NULL, NULL, &pDacl, NULL, &pSd))
+  {
+    return DM_FALSE;
+  }
+  if ((NULL == pSd) || (NULL == pDacl) || (0 == GetSecurityDescriptorControl(pSd, &wCtrl, &dwRev)))
+  {
+    if (NULL != pSd)
+    {
+      (void)LocalFree(pSd);
+    }
+    return DM_FALSE;
+  }
+  *pbProtected = (0u != (wCtrl & SE_DACL_PROTECTED)) ? DM_TRUE : DM_FALSE;
+  memset(&stAclInfo, 0, sizeof(stAclInfo));
+  if (0 == GetAclInformation(pDacl, &stAclInfo, (DWORD)sizeof(stAclInfo), AclSizeInformation))
+  {
+    (void)LocalFree(pSd);
+    return DM_FALSE;
+  }
+  *pdwAceCount = stAclInfo.AceCount;
+
+  memset(&uTok, 0, sizeof(uTok));
+  if (0 != OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hTok))
+  {
+    bTokOk = GetTokenInformation(hTok, TokenUser, uTok.au8Raw, (DWORD)sizeof(uTok.au8Raw), &dwNeed);
+    (void)CloseHandle(hTok);
+  }
+  if ((0 != bTokOk) && (NULL != uTok.stUser.User.Sid) && (1u == stAclInfo.AceCount) &&
+      (DM_TRUE == *pbProtected))
+  {
+    LPVOID pAce = NULL;
+    if ((0 != GetAce(pDacl, 0u, &pAce)) && (NULL != pAce))
+    {
+      ACCESS_ALLOWED_ACE *pstAllow = (ACCESS_ALLOWED_ACE *)pAce;
+      PSID pAceSid = (PSID)&pstAllow->SidStart;
+      BOOL bHasWorld = CreateWellKnownSid(WinWorldSid, NULL, au8WorldSid, &dwWorldLen);
+      BOOL bHasUsers = CreateWellKnownSid(WinBuiltinUsersSid, NULL, au8UsersSid, &dwUsersLen);
+      if ((ACCESS_ALLOWED_ACE_TYPE == pstAllow->Header.AceType) &&
+          (0 != EqualSid(pAceSid, uTok.stUser.User.Sid)) &&
+          ((0 == bHasWorld) || (0 == EqualSid(pAceSid, au8WorldSid))) &&
+          ((0 == bHasUsers) || (0 == EqualSid(pAceSid, au8UsersSid))))
+      {
+        bOk = DM_TRUE;
+      }
+    }
+  }
+  (void)LocalFree(pSd);
+  return bOk;
+}
+#endif
+
+static void test_fs_util_private_permissions(dm_in const char *pcDir)
+{
+  char acParent[384];
+  char acMid[384];
+  char acLeaf[384];
+  char acPrivFile[384];
+  char acPubFile[384];
+  char acPubDir[384];
+  char acTighten[384];
+
+  TEST_CASE("TC-FSU-13: private 0700/0600 permissions & Win32 SDDL owner-only protected DACL");
+  (void)snprintf(acParent, sizeof(acParent), "%s/existing_parent", pcDir);
+  (void)snprintf(acMid, sizeof(acMid), "%s/existing_parent/priv_mid", pcDir);
+  (void)snprintf(acLeaf, sizeof(acLeaf), "%s/existing_parent/priv_mid/priv_leaf", pcDir);
+  (void)snprintf(acPrivFile, sizeof(acPrivFile), "%s/existing_parent/priv_mid/priv_leaf/secret.key",
+                 pcDir);
+  (void)snprintf(acPubFile, sizeof(acPubFile), "%s/existing_parent/public.txt", pcDir);
+  (void)snprintf(acPubDir, sizeof(acPubDir), "%s/existing_parent/pub_dir", pcDir);
+  (void)snprintf(acTighten, sizeof(acTighten), "%s/existing_parent/tighten_dir", pcDir);
+
+  TEST_CHECK(DM_OK == dm_fs_mkdir_p(acParent, 0755));
+  TEST_CHECK(DM_OK == dm_fs_mkdir_p(acLeaf, 0700));
+  TEST_CHECK(DM_OK == dm_fs_write_atomic(acPrivFile, "secret-v1", 9u, 0600));
+  TEST_CHECK(DM_OK == dm_fs_write_atomic(acPubFile, "public-v1", 9u, 0644));
+  TEST_CHECK(DM_OK == dm_fs_mkdir_p(acPubDir, 0755));
+  TEST_CHECK(DM_OK == dm_fs_mkdir_p(acTighten, 0755));
+  TEST_CHECK(DM_OK == dm_fs_mkdir_p(acTighten, 0700));
+
+#if defined(_WIN32)
+  {
+    bool_t bProt = DM_FALSE;
+    DWORD dwCnt = 0u;
+
+    /* 1) 新建中间目录与末级目标目录：SE_DACL_PROTECTED + 唯一 TokenUser ACE */
+    TEST_CHECK(DM_TRUE == test__win_check_owner_only_dacl(acMid, &bProt, &dwCnt));
+    TEST_CHECK(DM_TRUE == test__win_check_owner_only_dacl(acLeaf, &bProt, &dwCnt));
+
+    /* 2) 私有文件 0600：SE_DACL_PROTECTED + 唯一 TokenUser ACE（覆盖写后仍保持） */
+    TEST_CHECK(DM_TRUE == test__win_check_owner_only_dacl(acPrivFile, &bProt, &dwCnt));
+    TEST_CHECK(DM_OK == dm_fs_write_atomic(acPrivFile, "secret-v2", 9u, 0600));
+    TEST_CHECK(DM_TRUE == test__win_check_owner_only_dacl(acPrivFile, &bProt, &dwCnt));
+
+    /* 3) 幂等收紧已存在的末级目录 */
+    TEST_CHECK(DM_TRUE == test__win_check_owner_only_dacl(acTighten, &bProt, &dwCnt));
+
+    /* 4) 非私有 0644/0755 与已有父目录未被强改写为 owner-only 受保护 DACL */
+    TEST_CHECK(DM_FALSE == test__win_check_owner_only_dacl(acParent, &bProt, &dwCnt));
+    TEST_CHECK(DM_FALSE == bProt);
+    TEST_CHECK(DM_FALSE == test__win_check_owner_only_dacl(acPubFile, &bProt, &dwCnt));
+    TEST_CHECK(DM_FALSE == bProt);
+    TEST_CHECK(DM_FALSE == test__win_check_owner_only_dacl(acPubDir, &bProt, &dwCnt));
+    TEST_CHECK(DM_FALSE == bProt);
+  }
+#else
+  {
+    dm_fs_st stReq;
+
+    memset(&stReq, 0, sizeof(stReq));
+    TEST_CHECK(0 == dm_fs_stat(NULL, &stReq, acLeaf, NULL));
+    TEST_CHECK(0700u == (stReq.statbuf.st_mode & 0777u));
+    dm_fs_req_cleanup(&stReq);
+
+    memset(&stReq, 0, sizeof(stReq));
+    TEST_CHECK(0 == dm_fs_stat(NULL, &stReq, acPrivFile, NULL));
+    TEST_CHECK(0600u == (stReq.statbuf.st_mode & 0777u));
+    dm_fs_req_cleanup(&stReq);
+  }
+#endif
+  return;
+}
+
 int main(void)
 {
   char acTmp[256] = {0};
@@ -951,6 +1112,7 @@ int main(void)
   test_sha256_all(acWork);
   test_fs_util_dir_and_rm(acWork);
   test_fs_util_rw_and_append(acWork);
+  test_fs_util_private_permissions(acWork);
 
   TEST_CHECK(DM_OK == dm_fs_rm_rf(acWork));
   dm_mem_trim();

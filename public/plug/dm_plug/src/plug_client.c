@@ -178,11 +178,17 @@ static void dm__plug_cli_timer_refresh(dm_io dm_plug_client_t *pstCli);
 static void dm__plug_cli_begin_close(dm_io dm_plug_client_t *pstCli, dm_in int iErr);
 
 #ifdef DM_ENABLE_TLS
+#if defined(_WIN32)
+extern void dm__tls_win_lock_ensure(void);
+#endif
 static uv_once_t g_stPlugPsaOnce = UV_ONCE_INIT;
 static int g_iPlugPsaOk = 0;
 
 static void dm__plug_cli_psa_init_once(void)
 {
+#if defined(_WIN32)
+  dm__tls_win_lock_ensure();
+#endif
   g_iPlugPsaOk = (PSA_SUCCESS == psa_crypto_init()) ? 1 : 0;
   return;
 }

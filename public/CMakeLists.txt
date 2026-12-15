@@ -24,7 +24,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # VERSION 需与 core/dm/include/dm/version.h 中的 DM_VERSION_* 宏保持一致,
 # 这是 dm 库自身的版本,与内置的 libuv 版本相互独立。
 project(dm
-  VERSION 3.5.0
+  VERSION 3.5.1
   DESCRIPTION "dm - core library demo project"
   LANGUAGES C)
 
@@ -77,6 +77,24 @@ set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${DM_OUTPUT_LIB}")
 set(CMAKE_PDB_OUTPUT_DIRECTORY     "${DM_OUTPUT_BIN}")
 
 # ----------------------------------------------------------------------------
+# 自有目标编译器强告警与跨项目可移植防呆辅助函数(绝不用于第三方 libuv 与 dm-uvtest)
+# ----------------------------------------------------------------------------
+function(dm_enable_strict_warnings target)
+  if(MSVC)
+    target_compile_options(${target} PRIVATE /W4 /WX /utf-8 /wd4200)
+    if(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
+      target_compile_options(${target} PRIVATE /experimental:c11atomics)
+    endif()
+    target_compile_definitions(${target} PRIVATE _CRT_SECURE_NO_WARNINGS)
+  else()
+    target_compile_options(${target} PRIVATE -Wall -Wextra -Werror)
+    if(UNIX AND NOT APPLE)
+      target_compile_definitions(${target} PRIVATE _GNU_SOURCE)
+    endif()
+  endif()
+endfunction()
+
+# ----------------------------------------------------------------------------
 # 第三方依赖
 # ----------------------------------------------------------------------------
 # libuv —— 内置、未修改,位于其原始位置（开启 PIC 供共享库 dm_plug_full 私有静态链接）。
@@ -105,8 +123,39 @@ if(DM_ENABLE_TLS OR DM_EXT_CRYPTO)
       target_include_directories(${_mb_tgt} SYSTEM PUBLIC
         "${PROJECT_SOURCE_DIR}/core/mbedtls/include"
         "${PROJECT_SOURCE_DIR}/core")
+      if(MSVC)
+        target_compile_options(${_mb_tgt} PRIVATE /utf-8)
+      endif()
     endif()
   endforeach()
+  if(WIN32 AND TARGET mbedcrypto)
+    add_library(dm_mbedtls_win_lock STATIC
+      "${PROJECT_SOURCE_DIR}/core/mbedtls_win_lock.c")
+    set_target_properties(dm_mbedtls_win_lock PROPERTIES
+      C_STANDARD 11
+      C_STANDARD_REQUIRED ON
+      POSITION_INDEPENDENT_CODE ON)
+    target_include_directories(dm_mbedtls_win_lock SYSTEM PRIVATE
+      "${PROJECT_SOURCE_DIR}/core/mbedtls/include"
+      "${PROJECT_SOURCE_DIR}/core")
+    target_compile_definitions(dm_mbedtls_win_lock PRIVATE
+      MBEDTLS_USER_CONFIG_FILE="${MBEDTLS_USER_CONFIG_FILE}")
+    dm_enable_strict_warnings(dm_mbedtls_win_lock)
+    if(MSVC)
+      if(CMAKE_SIZEOF_VOID_P EQUAL 4)
+        target_link_options(dm_mbedtls_win_lock INTERFACE "/INCLUDE:_g_pfDmTlsWinCrtInit")
+      else()
+        target_link_options(dm_mbedtls_win_lock INTERFACE "/INCLUDE:g_pfDmTlsWinCrtInit")
+      endif()
+    elseif(MINGW)
+      if(CMAKE_SIZEOF_VOID_P EQUAL 4)
+        target_link_options(dm_mbedtls_win_lock INTERFACE "-Wl,-u,_dm__tls_win_lock_ensure")
+      else()
+        target_link_options(dm_mbedtls_win_lock INTERFACE "-Wl,-u,dm__tls_win_lock_ensure")
+      endif()
+    endif()
+    target_link_libraries(mbedcrypto PUBLIC dm_mbedtls_win_lock)
+  endif()
 endif()
 
 # ----------------------------------------------------------------------------
@@ -123,18 +172,6 @@ add_library(dm_libuv_headers INTERFACE)
 target_include_directories(dm_libuv_headers INTERFACE
   "${PROJECT_SOURCE_DIR}/core/libuv/include")
 add_library(dm::libuv ALIAS dm_libuv_headers)
-
-# ----------------------------------------------------------------------------
-# 自有目标编译器强告警辅助函数(绝不用于第三方 libuv 与 dm-uvtest)
-# ----------------------------------------------------------------------------
-function(dm_enable_strict_warnings target)
-  if(MSVC)
-    target_compile_options(${target} PRIVATE /W4 /WX)
-    target_compile_definitions(${target} PRIVATE _CRT_SECURE_NO_WARNINGS)
-  else()
-    target_compile_options(${target} PRIVATE -Wall -Wextra -Werror)
-  endif()
-endfunction()
 
 # ----------------------------------------------------------------------------
 # 项目库:dm(共享 + 静态)

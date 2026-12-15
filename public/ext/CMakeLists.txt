@@ -193,7 +193,6 @@ if(DM_EXT_PROC AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/proc_ext/src/proc_ext.c")
   target_link_libraries(dm_ext_proc
     PUBLIC ${DM_EXT_CORE_TARGET})
   if(UNIX AND NOT APPLE)
-    target_compile_definitions(dm_ext_proc PRIVATE _GNU_SOURCE)
     target_link_libraries(dm_ext_proc PRIVATE util)
   endif()
   add_library(dm::ext_proc ALIAS dm_ext_proc)

@@ -21,6 +21,24 @@ extern "C"
 #define DM_PROC_DEFAULT_MAX_OUT (4u * 1024u * 1024u) /* 默认输出捕获上限 4MB */
 #define DM_PROC_READ_CHUNK_BYTES 1024u               /* 单次管道读块 1024B */
 
+/* 跨线程无锁取消令牌（零 _Atomic 泄露，C11/C++20 通用；严禁外部裸读写，
+ * 通过 dm_proc_cancel_set / dm_proc_cancel_reset / dm_proc_cancel_is_set 访问） */
+typedef struct dm_proc_cancel
+{
+  uint32 u32Flag; /* 0=未取消，非0=已取消（内部原子 Release/Acquire 读写） */
+} dm_proc_cancel_st;
+
+#define DM_PROC_CANCEL_INIT {0u}
+
+/* 触发取消令牌（全线程安全，原子 Release 写 1） */
+void dm_proc_cancel_set(dm_io dm_proc_cancel_st *pstCancel);
+
+/* 复位取消令牌以便复用（全线程安全，原子 Release 写 0） */
+void dm_proc_cancel_reset(dm_io dm_proc_cancel_st *pstCancel);
+
+/* 查询取消令牌状态（全线程安全，原子 Acquire 读；NULL 返回 DM_FALSE） */
+bool_t dm_proc_cancel_is_set(dm_in const dm_proc_cancel_st *pstCancel);
+
 /* 子进程启动配置（全字段只读借用，函数返回后调用方可立即释放） */
 typedef struct dm_proc_opt
 {
@@ -33,6 +51,8 @@ typedef struct dm_proc_opt
   uint32 u32MaxOutBytes;      /* 输出捕获上限，0 = 默认 4MB（超限继续排空防阻塞） */
   bool_t bHideWindow;         /* Win32: CREATE_NO_WINDOW，禁止弹出黑色控制台窗口 */
   bool_t bMergeStderr;        /* DM_TRUE=把 stderr 合并到 stdout 同一管道 */
+  const dm_proc_cancel_st
+      *pstCancel; /* 可选跨线程原子取消令牌（NULL=不启用，仅 run_isolated 生效） */
 } dm_proc_opt_st;
 
 /* 一次性短命令同步隔离执行结果 */
@@ -43,6 +63,7 @@ typedef struct dm_proc_res
   bool_t bSilenceKilled;    /* 是否因无输出超过 u32SilenceMs 被整树强杀 */
   bool_t bGrandchildReaped; /* 主进程退了但孙进程占着管道，已被 0 延迟强杀 */
   bool_t bTruncated;        /* 输出是否超过 uCap / u32MaxOutBytes 而截断 */
+  bool_t bCancelled;        /* 是否因 pstCancel 触发而被整树强杀（同时函数返回 DM_CANCELLED） */
 } dm_proc_res_st;
 
 typedef struct dm_proc dm_proc_st;

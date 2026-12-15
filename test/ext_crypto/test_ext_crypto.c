@@ -495,6 +495,212 @@ static void test__crypto_tamper_weak_and_zero(void)
   return;
 }
 
+/* ============================ RFC 8439 ChaCha20-Poly1305 ============================ */
+
+#define TEST_CP_CONC_THREADS 8u
+#define TEST_CP_CONC_ROUNDS 64u
+
+typedef struct test_cp_conc_ctx
+{
+  dm_barrier_t *pstBarrier;
+  uint32 u32Tid;
+  int iFail;
+} test_cp_conc_ctx_st;
+
+static void test__crypto_cp_conc_worker(void *pvArg)
+{
+  test_cp_conc_ctx_st *pstCtx = (test_cp_conc_ctx_st *)pvArg;
+  uint8 au8Key[DM_CRYPTO_CHACHAPOLY_KEY_LEN];
+  uint8 au8Nonce[DM_CRYPTO_CHACHAPOLY_NONCE_LEN];
+  uint8 au8Aad[16];
+  uint8 au8Plain[96];
+  uint8 au8Cipher[96];
+  uint8 au8Dec[96];
+  uint8 au8Tag[DM_CRYPTO_CHACHAPOLY_TAG_LEN];
+  dm_crypto_chachapoly_opt_st stOpt;
+  uint32 u32R = 0u;
+  uint32 u32I = 0u;
+
+  (void)dm_barrier_wait(pstCtx->pstBarrier);
+  for (u32R = 0u; u32R < TEST_CP_CONC_ROUNDS; u32R++)
+  {
+    for (u32I = 0u; u32I < sizeof(au8Key); u32I++)
+    {
+      au8Key[u32I] = (uint8)((pstCtx->u32Tid * 17u) + u32R + u32I);
+    }
+    for (u32I = 0u; u32I < sizeof(au8Nonce); u32I++)
+    {
+      au8Nonce[u32I] = (uint8)((pstCtx->u32Tid * 31u) ^ (u32R + u32I));
+    }
+    for (u32I = 0u; u32I < sizeof(au8Aad); u32I++)
+    {
+      au8Aad[u32I] = (uint8)(u32I + u32R);
+    }
+    for (u32I = 0u; u32I < sizeof(au8Plain); u32I++)
+    {
+      au8Plain[u32I] = (uint8)((u32I * 3u) ^ pstCtx->u32Tid ^ u32R);
+    }
+    memset(&stOpt, 0, sizeof(stOpt));
+    stOpt.pu8Key = au8Key;
+    stOpt.pu8Nonce = au8Nonce;
+    stOpt.pu8Aad = au8Aad;
+    stOpt.uAadLen = sizeof(au8Aad);
+    stOpt.pu8Input = au8Plain;
+    stOpt.uInputLen = sizeof(au8Plain);
+    if (DM_OK != dm_crypto_chacha20_poly1305_encrypt(&stOpt, au8Cipher, au8Tag))
+    {
+      pstCtx->iFail++;
+      continue;
+    }
+    stOpt.pu8Input = au8Cipher;
+    if ((DM_OK != dm_crypto_chacha20_poly1305_decrypt(&stOpt, au8Tag, au8Dec)) ||
+        (0 != memcmp(au8Dec, au8Plain, sizeof(au8Plain))))
+    {
+      pstCtx->iFail++;
+    }
+  }
+  return;
+}
+
+static void test__crypto_chacha20_poly1305(void)
+{
+  static const char s_acRfcPlain[] =
+      "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, "
+      "sunscreen would be it.";
+  uint8 au8Key[DM_CRYPTO_CHACHAPOLY_KEY_LEN];
+  uint8 au8Nonce[DM_CRYPTO_CHACHAPOLY_NONCE_LEN];
+  uint8 au8Aad[12];
+  uint8 au8ExpCt[114];
+  uint8 au8ExpTag[DM_CRYPTO_CHACHAPOLY_TAG_LEN];
+  uint8 au8Ct[114];
+  uint8 au8Pt[114];
+  uint8 au8Tag[DM_CRYPTO_CHACHAPOLY_TAG_LEN];
+  uint8 au8Zero[114];
+  uint8 au8InPlace[114];
+  dm_crypto_chachapoly_opt_st stOpt;
+  dm_barrier_t stBarrier;
+  dm_thread_t astThreads[TEST_CP_CONC_THREADS];
+  test_cp_conc_ctx_st astCtx[TEST_CP_CONC_THREADS];
+  uint32 u32I = 0u;
+
+  TEST_CASE("ChaCha20-Poly1305 (RFC 8439 §2.8.2): official vector, empty, in-place, tamper & 8T");
+  memset(au8Zero, 0, sizeof(au8Zero));
+
+  /* 1) RFC 8439 §2.8.2 官方向量 */
+  TEST_CHECK(32u == test__hex_decode("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c"
+                                     "9d9e9f",
+                                     au8Key, sizeof(au8Key)));
+  TEST_CHECK(12u == test__hex_decode("070000004041424344454647", au8Nonce, sizeof(au8Nonce)));
+  TEST_CHECK(12u == test__hex_decode("50515253c0c1c2c3c4c5c6c7", au8Aad, sizeof(au8Aad)));
+  TEST_CHECK(114u ==
+             test__hex_decode("d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6"
+                              "3dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b36"
+                              "92ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc"
+                              "3ff4def08e4b7a9de576d26586cec64b6116",
+                              au8ExpCt, sizeof(au8ExpCt)));
+  TEST_CHECK(16u ==
+             test__hex_decode("1ae10b594f09e26a7e902ecbd0600691", au8ExpTag, sizeof(au8ExpTag)));
+
+  memset(&stOpt, 0, sizeof(stOpt));
+  stOpt.pu8Key = au8Key;
+  stOpt.pu8Nonce = au8Nonce;
+  stOpt.pu8Aad = au8Aad;
+  stOpt.uAadLen = sizeof(au8Aad);
+  stOpt.pu8Input = (const uint8 *)s_acRfcPlain;
+  stOpt.uInputLen = 114u;
+  TEST_CHECK(DM_OK == dm_crypto_chacha20_poly1305_encrypt(&stOpt, au8Ct, au8Tag));
+  TEST_CHECK(0 == memcmp(au8Ct, au8ExpCt, 114u));
+  TEST_CHECK(0 == memcmp(au8Tag, au8ExpTag, 16u));
+
+  stOpt.pu8Input = au8Ct;
+  TEST_CHECK(DM_OK == dm_crypto_chacha20_poly1305_decrypt(&stOpt, au8Tag, au8Pt));
+  TEST_CHECK(0 == memcmp(au8Pt, s_acRfcPlain, 114u));
+
+  /* 2) 原地加解密（pu8Input == pu8Cipher / pu8Plain） */
+  memcpy(au8InPlace, s_acRfcPlain, 114u);
+  stOpt.pu8Input = au8InPlace;
+  TEST_CHECK(DM_OK == dm_crypto_chacha20_poly1305_encrypt(&stOpt, au8InPlace, au8Tag));
+  TEST_CHECK(0 == memcmp(au8InPlace, au8ExpCt, 114u));
+  TEST_CHECK(0 == memcmp(au8Tag, au8ExpTag, 16u));
+  TEST_CHECK(DM_OK == dm_crypto_chacha20_poly1305_decrypt(&stOpt, au8Tag, au8InPlace));
+  TEST_CHECK(0 == memcmp(au8InPlace, s_acRfcPlain, 114u));
+
+  /* 3) 空明文 + 非空 AAD；空明文 + 空 AAD */
+  stOpt.pu8Input = NULL;
+  stOpt.uInputLen = 0u;
+  stOpt.pu8Aad = au8Aad;
+  stOpt.uAadLen = sizeof(au8Aad);
+  TEST_CHECK(DM_OK == dm_crypto_chacha20_poly1305_encrypt(&stOpt, NULL, au8Tag));
+  TEST_CHECK(DM_OK == dm_crypto_chacha20_poly1305_decrypt(&stOpt, au8Tag, NULL));
+
+  stOpt.pu8Aad = NULL;
+  stOpt.uAadLen = 0u;
+  TEST_CHECK(DM_OK == dm_crypto_chacha20_poly1305_encrypt(&stOpt, NULL, au8Tag));
+  TEST_CHECK(DM_OK == dm_crypto_chacha20_poly1305_decrypt(&stOpt, au8Tag, NULL));
+
+  /* 4) 篡改密文 / 篡改 AAD / 篡改 tag 均返 DM_CRYPTO_AUTH 且 pu8Plain 擦零 */
+  stOpt.pu8Aad = au8Aad;
+  stOpt.uAadLen = sizeof(au8Aad);
+  stOpt.pu8Input = au8Ct;
+  stOpt.uInputLen = 114u;
+  memcpy(au8Tag, au8ExpTag, 16u);
+
+  au8Ct[0] ^= 0x01u;
+  memset(au8Pt, 0xAA, sizeof(au8Pt));
+  TEST_CHECK(DM_CRYPTO_AUTH == dm_crypto_chacha20_poly1305_decrypt(&stOpt, au8Tag, au8Pt));
+  TEST_CHECK(0 == memcmp(au8Pt, au8Zero, sizeof(au8Pt)));
+  au8Ct[0] ^= 0x01u;
+
+  au8Aad[5] ^= 0x40u;
+  memset(au8Pt, 0xBB, sizeof(au8Pt));
+  TEST_CHECK(DM_CRYPTO_AUTH == dm_crypto_chacha20_poly1305_decrypt(&stOpt, au8Tag, au8Pt));
+  TEST_CHECK(0 == memcmp(au8Pt, au8Zero, sizeof(au8Pt)));
+  au8Aad[5] ^= 0x40u;
+
+  au8Tag[15] ^= 0x80u;
+  memset(au8Pt, 0xCC, sizeof(au8Pt));
+  TEST_CHECK(DM_CRYPTO_AUTH == dm_crypto_chacha20_poly1305_decrypt(&stOpt, au8Tag, au8Pt));
+  TEST_CHECK(0 == memcmp(au8Pt, au8Zero, sizeof(au8Pt)));
+  au8Tag[15] ^= 0x80u;
+
+  /* 5) 非法参数与长度超限 */
+  TEST_CHECK(DM_INVALID == dm_crypto_chacha20_poly1305_encrypt(NULL, au8Ct, au8Tag));
+  TEST_CHECK(DM_INVALID == dm_crypto_chacha20_poly1305_decrypt(NULL, au8Tag, au8Pt));
+  TEST_CHECK(DM_INVALID == dm_crypto_chacha20_poly1305_encrypt(&stOpt, au8Ct, NULL));
+  stOpt.pu8Aad = NULL;
+  stOpt.uAadLen = 4u;
+  TEST_CHECK(DM_INVALID == dm_crypto_chacha20_poly1305_encrypt(&stOpt, au8Ct, au8Tag));
+  stOpt.uAadLen = 0u;
+  stOpt.pu8Input = NULL;
+  stOpt.uInputLen = 8u;
+  TEST_CHECK(DM_INVALID == dm_crypto_chacha20_poly1305_encrypt(&stOpt, au8Ct, au8Tag));
+  stOpt.pu8Input = au8Ct;
+  TEST_CHECK(DM_INVALID == dm_crypto_chacha20_poly1305_decrypt(&stOpt, au8Tag, NULL));
+#if SIZE_MAX > 0xFFFFFFFFu
+  stOpt.uInputLen = (size_t)0x0000004000000000ull;
+  TEST_CHECK(DM_RANGE == dm_crypto_chacha20_poly1305_encrypt(&stOpt, au8Ct, au8Tag));
+  TEST_CHECK(DM_RANGE == dm_crypto_chacha20_poly1305_decrypt(&stOpt, au8Tag, au8Pt));
+#endif
+
+  /* 6) 8 线程并发加解密无竞态 */
+  TEST_CHECK(0 == dm_barrier_init(&stBarrier, TEST_CP_CONC_THREADS));
+  memset(astCtx, 0, sizeof(astCtx));
+  for (u32I = 0u; u32I < TEST_CP_CONC_THREADS; u32I++)
+  {
+    astCtx[u32I].pstBarrier = &stBarrier;
+    astCtx[u32I].u32Tid = u32I;
+    TEST_CHECK(0 ==
+               dm_thread_create(&astThreads[u32I], test__crypto_cp_conc_worker, &astCtx[u32I]));
+  }
+  for (u32I = 0u; u32I < TEST_CP_CONC_THREADS; u32I++)
+  {
+    (void)dm_thread_join(&astThreads[u32I]);
+    TEST_CHECK(0 == astCtx[u32I].iFail);
+  }
+  dm_barrier_destroy(&stBarrier);
+  return;
+}
+
 int main(void)
 {
   const char *pcTagName = NULL;
@@ -506,6 +712,7 @@ int main(void)
   test__crypto_aes_gcm_vectors();
   test__crypto_ed25519_x25519_vectors();
   test__crypto_tamper_weak_and_zero();
+  test__crypto_chacha20_poly1305();
 
   pcTagName = dm_mem_tag_get_name(DM_MEM_TAG_EXT_4);
   TEST_CHECK((NULL != pcTagName) && (0 == strcmp(pcTagName, "ext.crypto")));

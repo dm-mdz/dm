@@ -491,6 +491,14 @@ static bool_t dm__win_drain_pipe(dm_in HANDLE hRead, dm_io dm__win_drain_ctx_st 
   }
 }
 
+static void dm__win_kill_job_and_wait(dm_in HANDLE hJob, dm_in HANDLE hProc, dm_out int *piExitCode)
+{
+  (void)TerminateJobObject(hJob, DM__WIN_KILL_EXIT_CODE);
+  (void)WaitForSingleObject(hProc, 500u);
+  *piExitCode = (int)DM__WIN_KILL_EXIT_CODE;
+  return;
+}
+
 int dm__plat_proc_run_isolated(dm_in const dm_proc_opt_st *pstOpt, dm_out char *pcOut,
                                dm_in size_t uCap, dm_out size_t *puOutLen,
                                dm_out dm_proc_res_st *pstRes)
@@ -500,6 +508,7 @@ int dm__plat_proc_run_isolated(dm_in const dm_proc_opt_st *pstOpt, dm_out char *
   uint64 u64StartMs = 0u;
   uint64 u64LastOutMs = 0u;
   int iRc = DM_FAILD;
+  int iRetRc = DM_OK;
 
   memset(&stDrain, 0, sizeof(stDrain));
   stDrain.pcOut = pcOut;
@@ -526,6 +535,14 @@ int dm__plat_proc_run_isolated(dm_in const dm_proc_opt_st *pstOpt, dm_out char *
     {
       u64LastOutMs = dm__win_now_ms();
     }
+    if (DM_TRUE == dm_proc_cancel_is_set(pstOpt->pstCancel))
+    {
+      dm__win_kill_job_and_wait(stProc.hJob, stProc.hProc, &pstRes->iExitCode);
+      pstRes->bCancelled = DM_TRUE;
+      iRetRc = DM_CANCELLED;
+      break;
+    }
+
     dwWait = WaitForSingleObject(stProc.hProc, (DM_TRUE == bGot) ? 0u : DM__WIN_POLL_SLICE_MS);
     if (WAIT_OBJECT_0 == dwWait)
     {
@@ -544,20 +561,24 @@ int dm__plat_proc_run_isolated(dm_in const dm_proc_opt_st *pstOpt, dm_out char *
       break;
     }
 
+    if (DM_TRUE == dm_proc_cancel_is_set(pstOpt->pstCancel))
+    {
+      dm__win_kill_job_and_wait(stProc.hJob, stProc.hProc, &pstRes->iExitCode);
+      pstRes->bCancelled = DM_TRUE;
+      iRetRc = DM_CANCELLED;
+      break;
+    }
+
     u64Now = dm__win_now_ms();
     if ((pstOpt->u32SilenceMs > 0u) && ((u64Now - u64LastOutMs) >= (uint64)pstOpt->u32SilenceMs))
     {
-      (void)TerminateJobObject(stProc.hJob, DM__WIN_KILL_EXIT_CODE);
-      (void)WaitForSingleObject(stProc.hProc, 500u);
-      pstRes->iExitCode = (int)DM__WIN_KILL_EXIT_CODE;
+      dm__win_kill_job_and_wait(stProc.hJob, stProc.hProc, &pstRes->iExitCode);
       pstRes->bSilenceKilled = DM_TRUE;
       break;
     }
     if ((u64Now - u64StartMs) >= (uint64)pstOpt->u32TimeoutMs)
     {
-      (void)TerminateJobObject(stProc.hJob, DM__WIN_KILL_EXIT_CODE);
-      (void)WaitForSingleObject(stProc.hProc, 500u);
-      pstRes->iExitCode = (int)DM__WIN_KILL_EXIT_CODE;
+      dm__win_kill_job_and_wait(stProc.hJob, stProc.hProc, &pstRes->iExitCode);
       pstRes->bTimedOut = DM_TRUE;
       break;
     }
@@ -575,7 +596,7 @@ int dm__plat_proc_run_isolated(dm_in const dm_proc_opt_st *pstOpt, dm_out char *
   {
     pcOut[stDrain.uOutLen] = '\0';
   }
-  return DM_OK;
+  return iRetRc;
 }
 
 int dm__plat_proc_spawn(dm_in const dm_proc_opt_st *pstOpt, dm_out void **ppvHandle,

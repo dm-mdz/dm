@@ -196,9 +196,10 @@ static void test_basic_edge_and_null_safety(void)
   test_rb_item_st stB;
   test_rb_item_st stNewA;
   dm_rb_node_st *pstN = NULL;
+  size_t uNodeSz = sizeof(dm_rb_node_st);
 
   TEST_CASE("rbtree: layout(24B on 64-bit), empty/single/pair, replace_node & NULL safety");
-  TEST_CHECK(sizeof(dm_rb_node_st) == (3u * sizeof(void *)));
+  TEST_CHECK(uNodeSz == (3u * sizeof(void *)));
   TEST_CHECK(DM_RB_EMPTY_ROOT(&stRoot));
   TEST_CHECK(DM_TRUE == verify_rb_invariants(&stRoot, 0u));
 

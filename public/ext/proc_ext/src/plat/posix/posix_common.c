@@ -456,3 +456,20 @@ int dm__posix_fd_write(dm_in int iFd, dm_in const uint8 *pu8Data, dm_in uint32 u
   }
   return DM_IO;
 }
+
+void dm__plat_cancel_set(dm_io dm_proc_cancel_st *pstCancel)
+{
+  __atomic_store_n(&pstCancel->u32Flag, 1u, __ATOMIC_RELEASE);
+  return;
+}
+
+void dm__plat_cancel_reset(dm_io dm_proc_cancel_st *pstCancel)
+{
+  __atomic_store_n(&pstCancel->u32Flag, 0u, __ATOMIC_RELEASE);
+  return;
+}
+
+bool_t dm__plat_cancel_is_set(dm_in const dm_proc_cancel_st *pstCancel)
+{
+  return (0u != __atomic_load_n(&pstCancel->u32Flag, __ATOMIC_ACQUIRE)) ? DM_TRUE : DM_FALSE;
+}

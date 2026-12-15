@@ -551,6 +551,25 @@ int dm__win_try_wait(dm_in HANDLE hProc, dm_io bool_t *pbExited, dm_out bool_t *
   return DM_OK;
 }
 
+void dm__plat_cancel_set(dm_io dm_proc_cancel_st *pstCancel)
+{
+  (void)InterlockedExchange((volatile LONG *)(void *)&pstCancel->u32Flag, 1L);
+  return;
+}
+
+void dm__plat_cancel_reset(dm_io dm_proc_cancel_st *pstCancel)
+{
+  (void)InterlockedExchange((volatile LONG *)(void *)&pstCancel->u32Flag, 0L);
+  return;
+}
+
+bool_t dm__plat_cancel_is_set(dm_in const dm_proc_cancel_st *pstCancel)
+{
+  return (0L != InterlockedCompareExchange((volatile LONG *)(uintptr_t)&pstCancel->u32Flag, 0L, 0L))
+             ? DM_TRUE
+             : DM_FALSE;
+}
+
 #else
 
 typedef enum dm__win_common_stub

@@ -15,6 +15,10 @@
 #define DM_MEM_TAG_PROC_EXT DM_MEM_TAG_EXT_0 /* "ext.proc" */
 #define DM_MEM_TAG_PTY DM_MEM_TAG_EXT_1      /* "ext.pty" */
 
+void dm__plat_cancel_set(dm_io dm_proc_cancel_st *pstCancel);
+void dm__plat_cancel_reset(dm_io dm_proc_cancel_st *pstCancel);
+bool_t dm__plat_cancel_is_set(dm_in const dm_proc_cancel_st *pstCancel);
+
 int dm__plat_proc_run_isolated(dm_in const dm_proc_opt_st *pstOpt, dm_out char *pcOut,
                                dm_in size_t uCap, dm_out size_t *puOutLen,
                                dm_out dm_proc_res_st *pstRes);

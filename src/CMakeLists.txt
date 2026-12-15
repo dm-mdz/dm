@@ -15,6 +15,9 @@ file(GLOB_RECURSE dm_main_sources CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/*.c")
 
 add_executable(dm_main ${dm_main_sources})
+set_target_properties(dm_main PROPERTIES
+  C_STANDARD 11
+  C_STANDARD_REQUIRED ON)
 # src/ 进包含路径:源码可用 "service/xxx.h" 等相对本目录的写法
 target_include_directories(dm_main PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_definitions(dm_main PRIVATE DM_SHARED)

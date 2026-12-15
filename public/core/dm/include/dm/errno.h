@@ -50,6 +50,7 @@
 #define DM__MOD_ERR_INIT (DM_ERRNO_BASE - 23)         /* 动态模块初始化失败 */
 #define DM__MOD_ERR_BUSY (DM_ERRNO_BASE - 24)         /* 动态模块排空中或槽位已满 */
 #define DM__MOD_ERR_NOT_FOUND (DM_ERRNO_BASE - 25)    /* 动态模块未找到 */
+#define DM__CANCELLED (DM_ERRNO_BASE - 26)            /* 操作被取消 */
 
 /*
  * 外部可选扩展错误码中立预留区间：[-101999, -101000]（共 1000 槽，与核心 [-100999, -100000]

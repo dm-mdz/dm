@@ -208,6 +208,8 @@ static void dm__db_drain_done_direct(dm_in uint64 u64Gen)
     dm__db_job_st stDone;
     bool_t bHas = DM_FALSE;
 
+    memset(&stDone, 0, sizeof(stDone));
+
     /* 若本轮实例已在 pfDone 回调内被 dm_db_close() 关闭或重建，立即退出，
      * 严禁对已销毁的 stLock 加锁或误消费新实例的完成队列 */
     if ((DM__DB_ST_CLOSED == g_stDbMgr.u8State) || (g_stDbMgr.u64Gen != u64Gen))

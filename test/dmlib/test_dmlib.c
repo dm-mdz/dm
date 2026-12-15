@@ -11,11 +11,12 @@
 #ifdef DM_ENABLE_GATHER
 #include <dm/gather.h>
 #endif
-#include <dm/list.h>
+#include <dm/diag.h>
 #include <dm/hash.h>
+#include <dm/list.h>
+#include <dm/log.h>
 #include <dm/mem.h>
 #include <dm/tlv.h>
-#include <dm/log.h>
 
 #include <errno.h>
 #include <stdio.h>
@@ -979,10 +980,10 @@ static void test_os_argv_utf8(dm_in int iMainArgc, dm_in char **ppcMainArgv)
 
 static void test_version(void)
 {
-  TEST_CASE("version: dm_version_string() == 3.5.0 and DM_VERSION_HEX == 0x030500");
-  TEST_CHECK(0 == strcmp(dm_version_string(), "3.5.0"));
-  TEST_CHECK(0x030500u == dm_version());
-  TEST_CHECK(0x030500u == dm_version_hex());
+  TEST_CASE("version: dm_version_string() == 3.5.1 and DM_VERSION_HEX == 0x030501");
+  TEST_CHECK(0 == strcmp(dm_version_string(), "3.5.1"));
+  TEST_CHECK(0x030501u == dm_version());
+  TEST_CHECK(0x030501u == dm_version_hex());
   return;
 }
 
@@ -1112,6 +1113,117 @@ static void test_dm_thread_safety(void)
   return;
 }
 
+/* ============================ dm/diag.h ============================ */
+#define TEST_DIAG_THREADS 8u
+#define TEST_DIAG_ITERS 10000u
+
+typedef struct test__diag_worker_ctx
+{
+  dm_barrier_t *pstBarrier;
+  dm_diag_u64_st *pstCnt;
+  dm_diag_u64_st *pstWarn;
+  dm_diag_u64_st *pstAllowed;
+} test__diag_worker_ctx_st;
+
+static void test__diag_worker(void *pvArg)
+{
+  test__diag_worker_ctx_st *pstCtx = (test__diag_worker_ctx_st *)pvArg;
+  uint32 u32I = 0u;
+
+  (void)dm_barrier_wait(pstCtx->pstBarrier);
+  if (DM_TRUE == dm_diag_warn_allow(pstCtx->pstWarn, 100000000ULL))
+  {
+    dm_diag_inc(pstCtx->pstAllowed);
+  }
+  for (u32I = 0u; u32I < TEST_DIAG_ITERS; u32I++)
+  {
+    dm_diag_inc(pstCtx->pstCnt);
+  }
+  return;
+}
+
+static void test_diag(void)
+{
+  dm_diag_u64_st stCnt = DM_DIAG_INIT;
+  dm_diag_u64_st stWarn = DM_DIAG_INIT;
+  dm_diag_u64_st stAllowed = DM_DIAG_INIT;
+  dm_diag_u64_st stL3 = DM_DIAG_INIT;
+  dm_diag_u64_st stFuture = DM_DIAG_INIT;
+  dm_barrier_t stBarrier;
+  dm_thread_t astThreads[TEST_DIAG_THREADS];
+  test__diag_worker_ctx_st astCtx[TEST_DIAG_THREADS];
+  uint32 u32I = 0u;
+  uint64 u64Now = 0ULL;
+  uint64 u64Until = 0ULL;
+  uint64 u64Future = 0ULL;
+  int iCancelCode = DM_CANCELLED;
+
+  TEST_CASE("diag: lockless L1 counters, L2 CAS warn throttle, L3 auto-expire & DM_CANCELLED");
+  TEST_CHECK(0 == strcmp(dm_errno_str(DM_CANCELLED), "operation cancelled"));
+  TEST_CHECK((DM_ERRNO_BASE - 26) == iCancelCode);
+
+  /* NULL 防护 */
+  dm_diag_inc(NULL);
+  dm_diag_add(NULL, 42ULL);
+  dm_diag_store(NULL, 99ULL);
+  TEST_CHECK(0ULL == dm_diag_load(NULL));
+  TEST_CHECK(DM_FALSE == dm_diag_warn_allow(NULL, DM_DIAG_WARN_WIN_NS));
+  dm_diag_l3_arm(NULL, 5u);
+  TEST_CHECK(DM_FALSE == dm_diag_l3_enabled(NULL));
+
+  /* L1 基础读写 */
+  TEST_CHECK(0ULL == dm_diag_load(&stCnt));
+  dm_diag_inc(&stCnt);
+  dm_diag_add(&stCnt, 9ULL);
+  TEST_CHECK(10ULL == dm_diag_load(&stCnt));
+  dm_diag_store(&stCnt, 0ULL);
+  TEST_CHECK(0ULL == dm_diag_load(&stCnt));
+
+  /* 8 线程并发 L1 递增 + L2 同窗仅放行 1 次 */
+  TEST_CHECK(0 == dm_barrier_init(&stBarrier, TEST_DIAG_THREADS));
+  for (u32I = 0u; u32I < TEST_DIAG_THREADS; u32I++)
+  {
+    astCtx[u32I].pstBarrier = &stBarrier;
+    astCtx[u32I].pstCnt = &stCnt;
+    astCtx[u32I].pstWarn = &stWarn;
+    astCtx[u32I].pstAllowed = &stAllowed;
+    TEST_CHECK(0 == dm_thread_create(&astThreads[u32I], test__diag_worker, &astCtx[u32I]));
+  }
+  for (u32I = 0u; u32I < TEST_DIAG_THREADS; u32I++)
+  {
+    TEST_CHECK(0 == dm_thread_join(&astThreads[u32I]));
+  }
+  dm_barrier_destroy(&stBarrier);
+  TEST_CHECK(((uint64)TEST_DIAG_THREADS * (uint64)TEST_DIAG_ITERS) == dm_diag_load(&stCnt));
+  TEST_CHECK(1ULL == dm_diag_load(&stAllowed));
+
+  /* L2 过窗再次放行 + 立即再次拒绝 */
+  dm_sleep(120u);
+  TEST_CHECK(DM_TRUE == dm_diag_warn_allow(&stWarn, 100000000ULL));
+  TEST_CHECK(DM_FALSE == dm_diag_warn_allow(&stWarn, 100000000ULL));
+
+  /* L2 并发倒序时间戳防护：pstLastNs 领先于当前采样时必须拒绝且不回滚覆盖 */
+  u64Future = dm_hrtime() + (10ULL * 1000000000ULL);
+  dm_diag_store(&stFuture, u64Future);
+  TEST_CHECK(DM_FALSE == dm_diag_warn_allow(&stFuture, 1000000000ULL));
+  TEST_CHECK(u64Future == dm_diag_load(&stFuture));
+
+  /* L3 动态追踪：默认关闭、超限钳位 300s、0 秒立即关、1 秒自动过期 */
+  TEST_CHECK(DM_FALSE == dm_diag_l3_enabled(&stL3));
+  dm_diag_l3_arm(&stL3, 999u);
+  TEST_CHECK(DM_TRUE == dm_diag_l3_enabled(&stL3));
+  u64Now = dm_hrtime();
+  u64Until = dm_diag_load(&stL3);
+  TEST_CHECK((u64Until > u64Now) && ((u64Until - u64Now) <= (301ULL * 1000000000ULL)));
+  dm_diag_l3_arm(&stL3, 0u);
+  TEST_CHECK(DM_FALSE == dm_diag_l3_enabled(&stL3));
+  dm_diag_l3_arm(&stL3, 1u);
+  TEST_CHECK(DM_TRUE == dm_diag_l3_enabled(&stL3));
+  dm_sleep(1100u);
+  TEST_CHECK(DM_FALSE == dm_diag_l3_enabled(&stL3));
+  return;
+}
+
 int main(int iArgc, char **ppcArgv)
 {
   if ((iArgc >= 2) && (0 == strcmp(ppcArgv[1], TEST_ARGV_UTF8_FLAG)))
@@ -1133,6 +1245,7 @@ int main(int iArgc, char **ppcArgv)
   test_os_argv_utf8(iArgc, ppcArgv);
   test_ext_neutral_contract();
   test_dm_thread_safety();
+  test_diag();
   test_mem_replace_guard();
   printf("==== %d passed, %d failed ====\n", g_iPass, g_iFail);
   return (g_iFail > 0) ? 1 : 0;

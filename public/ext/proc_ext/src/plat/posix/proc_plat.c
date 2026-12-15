@@ -590,6 +590,14 @@ static int dm__posix_calc_poll_ms(dm_in uint64 u64Now, dm_in uint64 u64StartMs,
   return (u64Rem == 0u) ? 1 : (int)u64Rem;
 }
 
+static void dm__posix_kill_and_reap(dm_in pid_t tPid, dm_out int *piExitCode)
+{
+  (void)dm__plat_proc_kill_tree((int)tPid);
+  dm__posix_wait_blocking(tPid, piExitCode, NULL);
+  dm__posix_wait_pgid_gone(tPid);
+  return;
+}
+
 int dm__plat_proc_run_isolated(dm_in const dm_proc_opt_st *pstOpt, dm_out char *pcOut,
                                dm_in size_t uCap, dm_out size_t *puOutLen,
                                dm_out dm_proc_res_st *pstRes)
@@ -597,6 +605,7 @@ int dm__plat_proc_run_isolated(dm_in const dm_proc_opt_st *pstOpt, dm_out char *
   pid_t tPid = -1;
   int iOutFd = -1;
   int iRc = DM_FAILD;
+  int iRetRc = DM_OK;
   uint64 u64StartMs = 0u;
   uint64 u64LastOutMs = 0u;
   dm__posix_drain_ctx_st stDrain;
@@ -624,6 +633,14 @@ int dm__plat_proc_run_isolated(dm_in const dm_proc_opt_st *pstOpt, dm_out char *
     bool_t bGot = DM_FALSE;
     bool_t bEof = DM_FALSE;
 
+    if (DM_TRUE == dm_proc_cancel_is_set(pstOpt->pstCancel))
+    {
+      dm__posix_kill_and_reap(tPid, &pstRes->iExitCode);
+      pstRes->bCancelled = DM_TRUE;
+      iRetRc = DM_CANCELLED;
+      break;
+    }
+
     stPfd.fd = iOutFd;
     stPfd.events = POLLIN | POLLHUP;
     stPfd.revents = 0;
@@ -640,6 +657,14 @@ int dm__plat_proc_run_isolated(dm_in const dm_proc_opt_st *pstOpt, dm_out char *
     if (DM_TRUE == bGot)
     {
       u64LastOutMs = dm__posix_now_ms();
+    }
+
+    if (DM_TRUE == dm_proc_cancel_is_set(pstOpt->pstCancel))
+    {
+      dm__posix_kill_and_reap(tPid, &pstRes->iExitCode);
+      pstRes->bCancelled = DM_TRUE;
+      iRetRc = DM_CANCELLED;
+      break;
     }
 
     {
@@ -670,17 +695,13 @@ int dm__plat_proc_run_isolated(dm_in const dm_proc_opt_st *pstOpt, dm_out char *
     u64Now = dm__posix_now_ms();
     if ((pstOpt->u32SilenceMs > 0u) && ((u64Now - u64LastOutMs) >= (uint64)pstOpt->u32SilenceMs))
     {
-      (void)dm__plat_proc_kill_tree((int)tPid);
-      dm__posix_wait_blocking(tPid, &pstRes->iExitCode, NULL);
-      dm__posix_wait_pgid_gone(tPid);
+      dm__posix_kill_and_reap(tPid, &pstRes->iExitCode);
       pstRes->bSilenceKilled = DM_TRUE;
       break;
     }
     if ((u64Now - u64StartMs) >= (uint64)pstOpt->u32TimeoutMs)
     {
-      (void)dm__plat_proc_kill_tree((int)tPid);
-      dm__posix_wait_blocking(tPid, &pstRes->iExitCode, NULL);
-      dm__posix_wait_pgid_gone(tPid);
+      dm__posix_kill_and_reap(tPid, &pstRes->iExitCode);
       pstRes->bTimedOut = DM_TRUE;
       break;
     }
@@ -696,7 +717,7 @@ int dm__plat_proc_run_isolated(dm_in const dm_proc_opt_st *pstOpt, dm_out char *
   {
     pcOut[stDrain.uOutLen] = '\0';
   }
-  return DM_OK;
+  return iRetRc;
 }
 
 /* ============================ 异步进程平台接口 ============================ */

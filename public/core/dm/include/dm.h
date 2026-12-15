@@ -116,7 +116,8 @@ extern "C"
   XX(MOD_ERR_ABI, "module abi mismatch")                                                           \
   XX(MOD_ERR_INIT, "module init failed")                                                           \
   XX(MOD_ERR_BUSY, "module busy or draining")                                                      \
-  XX(MOD_ERR_NOT_FOUND, "module not found")
+  XX(MOD_ERR_NOT_FOUND, "module not found")                                                        \
+  XX(CANCELLED, "operation cancelled")
 
 /* 枚举:由 DM_ERRNO_MAP 生成(第二条参数 _ 在枚举中忽略) */
 typedef enum
