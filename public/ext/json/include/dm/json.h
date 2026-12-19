@@ -20,6 +20,10 @@ extern "C"
 #define DM_JSON_SYNTAX (DM_ERR_EXT_BASE - 32)     /* -101032：JSON 语法错误或非法 UTF-8 */
 #define DM_JSON_DEFAULT_MAX_BYTES (1024u * 1024u) /* 默认最大 JSON 体积 1MB */
 
+/* 解析选项位标志（用于 dm_json_read_opts） */
+#define DM_JSON_READ_DEFAULT (0u)
+#define DM_JSON_READ_NUMBER_AS_RAW (1u << 0u) /* 对应 YYJSON_READ_NUMBER_AS_RAW */
+
 /* 序列化选项位标志（用于 dm_json_write_opts） */
 #define DM_JSON_WRITE_COMPACT (0u)          /* 紧凑单行输出（默认） */
 #define DM_JSON_WRITE_PRETTY_2SP (1u << 0u) /* 两空格缩进美化输出 */
@@ -35,7 +39,8 @@ typedef enum dm_json_type
   DM_JSON_REAL,
   DM_JSON_STR,
   DM_JSON_ARR,
-  DM_JSON_OBJ
+  DM_JSON_OBJ,
+  DM_JSON_RAW
 } dm_json_type_et;
 
 /* 纯不透明句柄（yyjson.h 仅在 src/json/dm_json.c 内部包含，对外 0 泄露） */
@@ -55,6 +60,10 @@ typedef struct dm_json_obj_iter
 /* 安全解析只读 JSON（uMaxBytes==0 使用默认 1MB；超限返 NULL 且 *piErr=DM_OVERFLOW） */
 dm_json_doc_t *dm_json_read(dm_in const char *pcText, dm_in size_t uLen, dm_in size_t uMaxBytes,
                             dm_out int *piErr);
+
+/* 带选项解析只读 JSON（uMaxBytes==0 使用默认 1MB；超限返 NULL 且 *piErr=DM_OVERFLOW） */
+dm_json_doc_t *dm_json_read_opts(dm_in const char *pcText, dm_in size_t uLen,
+                                 dm_in size_t uMaxBytes, dm_in uint32 u32Flags, dm_out int *piErr);
 
 /* 敏感 JSON 解析（全程走内部敏感分配器，dm_json_doc_free 时自动擦零全部 AST 内存） */
 dm_json_doc_t *dm_json_read_sensitive(dm_in const char *pcText, dm_in size_t uLen,
@@ -77,6 +86,8 @@ bool_t dm_json_bool(dm_in const dm_json_val_t *pstRoot, dm_in const char *pcPtr,
 /* 只读 DOM 节点类型判定与标量取值（纯借用，NULL 安全；类型不符返回 NULL/DM_FALSE） */
 dm_json_type_et dm_json_val_type(dm_in const dm_json_val_t *pstVal);
 const char *dm_json_val_str(dm_in const dm_json_val_t *pstVal, dm_out size_t *puLen);
+/* 若节点为原始字面量（YYJSON_TYPE_RAW），返回原始串与字节长（puLen 可 NULL），否则返 NULL */
+const char *dm_json_val_raw(dm_in const dm_json_val_t *pstVal, dm_out size_t *puLen);
 bool_t dm_json_val_int(dm_in const dm_json_val_t *pstVal, dm_out int64 *pi64Out);
 bool_t dm_json_val_u64(dm_in const dm_json_val_t *pstVal, dm_out uint64 *pu64Out);
 bool_t dm_json_val_double(dm_in const dm_json_val_t *pstVal, dm_out double *pdOut);

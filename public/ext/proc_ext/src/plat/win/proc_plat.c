@@ -30,6 +30,7 @@
 #define DM__WIN_FILETIME_EPOCH_DIFF 116444736000000000ull
 #define DM__WIN_POLL_SLICE_MS 10u
 #define DM__WIN_MAX_KILL_DEPTH 8u
+#define DM__WIN_KILL_TERM_SIGNAL 9
 
 typedef struct dm__win_proc
 {
@@ -729,17 +730,22 @@ static bool_t dm__win_stdin_pump_step(dm_io dm__win_stdin_pump_st *pstPump)
   return bProgressed;
 }
 
-static void dm__win_kill_job_and_wait(dm_in HANDLE hJob, dm_in HANDLE hProc, dm_out int *piExitCode)
+static void dm__win_kill_job_and_wait(dm_in HANDLE hJob, dm_in HANDLE hProc, dm_out int *piExitCode,
+                                      dm_out int *piTermSig)
 {
   (void)TerminateJobObject(hJob, DM__WIN_KILL_EXIT_CODE);
   (void)WaitForSingleObject(hProc, 500u);
   *piExitCode = (int)DM__WIN_KILL_EXIT_CODE;
+  if (NULL != piTermSig)
+  {
+    *piTermSig = DM__WIN_KILL_TERM_SIGNAL;
+  }
   return;
 }
 
 static void dm__win_finalize_io(dm_io dm_proc_io_st *pstIo,
                                 dm_in const dm__win_drain_ctx_st *pstOutDrain,
-                                dm_in const dm__win_drain_ctx_st *pstErrDrain,
+                                dm_in const dm__win_drain_ctx_st *pstErrDrain, dm_in int iTermSig,
                                 dm_io dm_proc_res_st *pstRes)
 {
   pstRes->bTruncated =
@@ -764,6 +770,10 @@ static void dm__win_finalize_io(dm_io dm_proc_io_st *pstIo,
   if ((NULL != pstIo->pcErr) && (pstErrDrain->uOutLen < pstIo->uErrCap))
   {
     pstIo->pcErr[pstErrDrain->uOutLen] = '\0';
+  }
+  if (NULL != pstIo->piTermSignal)
+  {
+    *pstIo->piTermSignal = iTermSig;
   }
   return;
 }
@@ -807,6 +817,7 @@ int dm__plat_proc_run_isolated_ex(dm_in const dm_proc_run_ex_st *pstEx, dm_io dm
   uint64 u64LastOutMs = 0u;
   int iRc = DM_FAILD;
   int iRetRc = DM_OK;
+  int iTermSig = 0;
 
   memset(&stCfg, 0, sizeof(stCfg));
   memset(&stOutDrain, 0, sizeof(stOutDrain));
@@ -824,6 +835,10 @@ int dm__plat_proc_run_isolated_ex(dm_in const dm_proc_run_ex_st *pstEx, dm_io dm
 
   if (NULL != pstIo)
   {
+    if (NULL != pstIo->piTermSignal)
+    {
+      *pstIo->piTermSignal = 0;
+    }
     stOutDrain.pcOut = pstIo->pcOut;
     stOutDrain.uSaveCap =
         dm__win_calc_save_cap(pstIo->pcOut, pstIo->uOutCap, pstOpt->u32MaxOutBytes, bReserveNul);
@@ -873,7 +888,7 @@ int dm__plat_proc_run_isolated_ex(dm_in const dm_proc_run_ex_st *pstEx, dm_io dm
     }
     if (DM_TRUE == dm_proc_cancel_is_set(pstOpt->pstCancel))
     {
-      dm__win_kill_job_and_wait(stProc.hJob, stProc.hProc, &pstRes->iExitCode);
+      dm__win_kill_job_and_wait(stProc.hJob, stProc.hProc, &pstRes->iExitCode, &iTermSig);
       pstRes->bCancelled = DM_TRUE;
       iRetRc = DM_CANCELLED;
       break;
@@ -899,7 +914,7 @@ int dm__plat_proc_run_isolated_ex(dm_in const dm_proc_run_ex_st *pstEx, dm_io dm
 
     if (DM_TRUE == dm_proc_cancel_is_set(pstOpt->pstCancel))
     {
-      dm__win_kill_job_and_wait(stProc.hJob, stProc.hProc, &pstRes->iExitCode);
+      dm__win_kill_job_and_wait(stProc.hJob, stProc.hProc, &pstRes->iExitCode, &iTermSig);
       pstRes->bCancelled = DM_TRUE;
       iRetRc = DM_CANCELLED;
       break;
@@ -908,13 +923,13 @@ int dm__plat_proc_run_isolated_ex(dm_in const dm_proc_run_ex_st *pstEx, dm_io dm
     u64Now = dm__win_now_ms();
     if ((pstOpt->u32SilenceMs > 0u) && ((u64Now - u64LastOutMs) >= (uint64)pstOpt->u32SilenceMs))
     {
-      dm__win_kill_job_and_wait(stProc.hJob, stProc.hProc, &pstRes->iExitCode);
+      dm__win_kill_job_and_wait(stProc.hJob, stProc.hProc, &pstRes->iExitCode, &iTermSig);
       pstRes->bSilenceKilled = DM_TRUE;
       break;
     }
     if ((u64Now - u64StartMs) >= (uint64)pstOpt->u32TimeoutMs)
     {
-      dm__win_kill_job_and_wait(stProc.hJob, stProc.hProc, &pstRes->iExitCode);
+      dm__win_kill_job_and_wait(stProc.hJob, stProc.hProc, &pstRes->iExitCode, &iTermSig);
       pstRes->bTimedOut = DM_TRUE;
       break;
     }
@@ -925,7 +940,7 @@ int dm__plat_proc_run_isolated_ex(dm_in const dm_proc_run_ex_st *pstEx, dm_io dm
   dm__win_close_handle(&stProc.hErrRead);
   dm__win_close_handle(&stProc.hJob);
   dm__win_close_handle(&stProc.hProc);
-  dm__win_finalize_io(pstIo, &stOutDrain, &stErrDrain, pstRes);
+  dm__win_finalize_io(pstIo, &stOutDrain, &stErrDrain, iTermSig, pstRes);
   return iRetRc;
 }
 

@@ -550,6 +550,9 @@ static void test_tc_dm_024_json_null_robustness(void)
 
   TEST_CHECK(DM_JSON_NONE == dm_json_val_type(NULL), "TC-DM-024: val_type(NULL)");
   TEST_CHECK((NULL == dm_json_val_str(NULL, &uLen)) && (0u == uLen), "TC-DM-024: val_str(NULL)");
+  uLen = 123u;
+  TEST_CHECK((NULL == dm_json_val_raw(NULL, &uLen)) && (0u == uLen), "TC-DM-024: val_raw(NULL)");
+  TEST_CHECK(NULL == dm_json_val_raw(NULL, NULL), "TC-DM-024: val_raw(NULL, NULL)");
   TEST_CHECK(DM_FALSE == dm_json_val_int(NULL, &i64Val), "TC-DM-024: val_int(NULL)");
   TEST_CHECK(DM_FALSE == dm_json_val_u64(NULL, &u64Val), "TC-DM-024: val_u64(NULL)");
   TEST_CHECK(DM_FALSE == dm_json_val_double(NULL, &dVal), "TC-DM-024: val_double(NULL)");
@@ -622,6 +625,136 @@ static void test_tc_dm_024_json_null_robustness(void)
   return;
 }
 
+static void test_tc_dm_025_json_read_opts_raw_number(void)
+{
+  static const char s_acPayload[] = "{\"a\":1e2,\"b\":0.00001,\"c\":-42,\"s\":\"1e2\"}";
+  char acBuf[64];
+  size_t uPayLen = sizeof(s_acPayload) - 1u;
+  dm_json_doc_t *pstDocRaw = NULL;
+  dm_json_doc_t *pstDocDef = NULL;
+  dm_json_doc_t *pstDocRead = NULL;
+  dm_json_doc_t *pstDocUnk = NULL;
+  const dm_json_val_t *pstRoot = NULL;
+  const dm_json_val_t *pstVal = NULL;
+  const char *pcRaw = NULL;
+  const char *pcStr = NULL;
+  size_t uLen = 0u;
+  int64 i64Val = 0;
+  uint64 u64Val = 0u;
+  double dVal = 0.0;
+  int iErr = DM_OK;
+  dm_mem_tag_stat_st stStat;
+
+  /* 1) DM_JSON_READ_NUMBER_AS_RAW：保留原始数字字面量且不依赖调用方入参缓冲 */
+  memcpy(acBuf, s_acPayload, uPayLen + 1u);
+  pstDocRaw = dm_json_read_opts(acBuf, uPayLen, 0u, DM_JSON_READ_NUMBER_AS_RAW, &iErr);
+  memset(acBuf, 'X', sizeof(acBuf));
+  TEST_CHECK((NULL != pstDocRaw) && (DM_OK == iErr), "TC-DM-025: read_opts raw number");
+  pstRoot = dm_json_doc_root(pstDocRaw);
+  TEST_CHECK(DM_JSON_OBJ == dm_json_val_type(pstRoot), "TC-DM-025: raw doc root type OBJ");
+
+  uLen = 99u;
+  TEST_CHECK((NULL == dm_json_val_raw(pstRoot, &uLen)) && (0u == uLen),
+             "TC-DM-025: obj node val_raw returns NULL and zeroes len");
+
+  pstVal = dm_json_obj_get(pstRoot, "a");
+  TEST_CHECK(DM_JSON_RAW == dm_json_val_type(pstVal), "TC-DM-025: a type DM_JSON_RAW");
+  pcRaw = dm_json_val_raw(pstVal, &uLen);
+  TEST_CHECK((NULL != pcRaw) && (3u == uLen) && (0 == strcmp(pcRaw, "1e2")),
+             "TC-DM-025: a raw == \"1e2\" len 3");
+  pcRaw = dm_json_val_raw(pstVal, NULL);
+  TEST_CHECK((NULL != pcRaw) && (0 == strcmp(pcRaw, "1e2")), "TC-DM-025: a raw with puLen==NULL");
+  TEST_CHECK(NULL == dm_json_val_str(pstVal, &uLen), "TC-DM-025: raw node rejects val_str");
+  TEST_CHECK(DM_FALSE == dm_json_val_double(pstVal, &dVal),
+             "TC-DM-025: raw node rejects val_double");
+  TEST_CHECK(DM_FALSE == dm_json_val_int(pstVal, &i64Val), "TC-DM-025: raw node rejects val_int");
+  TEST_CHECK(DM_FALSE == dm_json_val_u64(pstVal, &u64Val), "TC-DM-025: raw node rejects val_u64");
+
+  pstVal = dm_json_obj_get(pstRoot, "b");
+  TEST_CHECK(DM_JSON_RAW == dm_json_val_type(pstVal), "TC-DM-025: b type DM_JSON_RAW");
+  pcRaw = dm_json_val_raw(pstVal, &uLen);
+  TEST_CHECK((NULL != pcRaw) && (7u == uLen) && (0 == strcmp(pcRaw, "0.00001")),
+             "TC-DM-025: b raw == \"0.00001\" len 7");
+
+  pstVal = dm_json_obj_get(pstRoot, "c");
+  TEST_CHECK(DM_JSON_RAW == dm_json_val_type(pstVal), "TC-DM-025: c type DM_JSON_RAW");
+  pcRaw = dm_json_val_raw(pstVal, &uLen);
+  TEST_CHECK((NULL != pcRaw) && (3u == uLen) && (0 == strcmp(pcRaw, "-42")),
+             "TC-DM-025: c raw == \"-42\" len 3");
+
+  pstVal = dm_json_obj_get(pstRoot, "s");
+  TEST_CHECK(DM_JSON_STR == dm_json_val_type(pstVal), "TC-DM-025: s type DM_JSON_STR");
+  uLen = 77u;
+  TEST_CHECK((NULL == dm_json_val_raw(pstVal, &uLen)) && (0u == uLen),
+             "TC-DM-025: string node val_raw returns NULL and zeroes len");
+  pcStr = dm_json_val_str(pstVal, &uLen);
+  TEST_CHECK((NULL != pcStr) && (3u == uLen) && (0 == strcmp(pcStr, "1e2")),
+             "TC-DM-025: string node still readable via val_str");
+
+  /* 2) DM_JSON_READ_DEFAULT 与 dm_json_read 行为完全一致；未知标志位忽略 */
+  pstDocDef = dm_json_read_opts(s_acPayload, uPayLen, 0u, DM_JSON_READ_DEFAULT, &iErr);
+  TEST_CHECK((NULL != pstDocDef) && (DM_OK == iErr), "TC-DM-025: read_opts default");
+  pstDocRead = dm_json_read(s_acPayload, uPayLen, 0u, &iErr);
+  TEST_CHECK((NULL != pstDocRead) && (DM_OK == iErr), "TC-DM-025: dm_json_read");
+  pstDocUnk = dm_json_read_opts(s_acPayload, uPayLen, 0u, (1u << 15), NULL);
+  TEST_CHECK(NULL != pstDocUnk, "TC-DM-025: read_opts unknown flag with piErr==NULL");
+
+  pstRoot = dm_json_doc_root(pstDocDef);
+  TEST_CHECK(DM_JSON_REAL == dm_json_val_type(dm_json_obj_get(pstRoot, "a")),
+             "TC-DM-025: default a is REAL");
+  TEST_CHECK((DM_TRUE == dm_json_val_double(dm_json_obj_get(pstRoot, "a"), &dVal)) &&
+                 (fabs(dVal - 100.0) < 1e-9),
+             "TC-DM-025: default a == 100.0");
+  uLen = 55u;
+  TEST_CHECK((NULL == dm_json_val_raw(dm_json_obj_get(pstRoot, "a"), &uLen)) && (0u == uLen),
+             "TC-DM-025: default a rejects val_raw");
+  TEST_CHECK((DM_TRUE == dm_json_val_double(dm_json_obj_get(pstRoot, "b"), &dVal)) &&
+                 (fabs(dVal - 0.00001) < 1e-12),
+             "TC-DM-025: default b == 0.00001");
+  TEST_CHECK((DM_TRUE == dm_json_val_int(dm_json_obj_get(pstRoot, "c"), &i64Val)) &&
+                 (-42LL == i64Val),
+             "TC-DM-025: default c == -42");
+  TEST_CHECK(DM_JSON_REAL == dm_json_val_type(dm_json_obj_get(dm_json_doc_root(pstDocRead), "a")),
+             "TC-DM-025: dm_json_read matches default a REAL");
+  TEST_CHECK(DM_JSON_INT == dm_json_val_type(dm_json_obj_get(dm_json_doc_root(pstDocRead), "c")),
+             "TC-DM-025: dm_json_read matches default c INT");
+  TEST_CHECK(DM_JSON_REAL == dm_json_val_type(dm_json_obj_get(dm_json_doc_root(pstDocUnk), "a")),
+             "TC-DM-025: unknown flag keeps default REAL");
+
+  dm_json_doc_free(pstDocRaw);
+  dm_json_doc_free(pstDocDef);
+  dm_json_doc_free(pstDocRead);
+  dm_json_doc_free(pstDocUnk);
+
+  /* 3) NULL、空串、超 uMaxBytes 与语法错误拦截 */
+  TEST_CHECK(NULL == dm_json_read_opts(NULL, 4u, 0u, DM_JSON_READ_NUMBER_AS_RAW, &iErr),
+             "TC-DM-025: NULL text returns NULL");
+  TEST_CHECK_INT(iErr, DM_INVALID, "TC-DM-025: NULL text -> DM_INVALID");
+
+  TEST_CHECK(NULL == dm_json_read_opts("", 0u, 0u, DM_JSON_READ_NUMBER_AS_RAW, &iErr),
+             "TC-DM-025: empty text returns NULL");
+  TEST_CHECK_INT(iErr, DM_INVALID, "TC-DM-025: empty text -> DM_INVALID");
+
+  TEST_CHECK(NULL == dm_json_read_opts(s_acPayload, uPayLen, 8u, DM_JSON_READ_NUMBER_AS_RAW, &iErr),
+             "TC-DM-025: uLen > uMaxBytes returns NULL");
+  TEST_CHECK_INT(iErr, DM_OVERFLOW, "TC-DM-025: uLen > uMaxBytes -> DM_OVERFLOW");
+
+  TEST_CHECK(NULL == dm_json_read_opts("{\"a\":1e}", 8u, 0u, DM_JSON_READ_NUMBER_AS_RAW, &iErr),
+             "TC-DM-025: malformed number rejected");
+  TEST_CHECK_INT(iErr, DM_JSON_SYNTAX, "TC-DM-025: malformed number -> DM_JSON_SYNTAX");
+
+  TEST_CHECK(NULL == dm_json_read_opts("{\"a\":1,}", 8u, 0u, DM_JSON_READ_NUMBER_AS_RAW, &iErr),
+             "TC-DM-025: trailing comma rejected in raw mode");
+  TEST_CHECK_INT(iErr, DM_JSON_SYNTAX, "TC-DM-025: trailing comma -> DM_JSON_SYNTAX");
+
+  TEST_CHECK(NULL == dm_json_read_opts("{\"a\":1e}", 8u, 0u, DM_JSON_READ_NUMBER_AS_RAW, NULL),
+             "TC-DM-025: syntax error with piErr==NULL safe");
+
+  dm_mem_tag_stat(DM_MEM_TAG_EXT_6, &stStat);
+  TEST_CHECK(0u == stStat.u64LiveBytes, "TC-DM-025: DM_MEM_TAG_EXT_6 live bytes == 0");
+  return;
+}
+
 int main(void)
 {
   size_t uBaseLeaked = 0u;
@@ -636,6 +769,7 @@ int main(void)
   test_tc_dm_022_json_dom_readonly();
   test_tc_dm_023_json_mut_construct_and_write_opts();
   test_tc_dm_024_json_null_robustness();
+  test_tc_dm_025_json_read_opts_raw_number();
 
   pcTagJ = dm_mem_tag_get_name(DM_MEM_TAG_EXT_6);
   pcTagS = dm_mem_tag_get_name(DM_MEM_TAG_EXT_7);

@@ -890,11 +890,17 @@ static int dm__posix_calc_poll_ms(dm_in uint64 u64Now, dm_in uint64 u64StartMs,
   return (u64Rem == 0u) ? 1 : (int)u64Rem;
 }
 
-static void dm__posix_kill_and_reap(dm_in pid_t tPid, dm_out int *piExitCode)
+static void dm__posix_kill_and_reap(dm_in pid_t tPid, dm_out int *piExitCode, dm_out int *piTermSig)
 {
+  int iSig = 0;
+
   (void)dm__plat_proc_kill_tree((int)tPid);
-  dm__posix_wait_blocking(tPid, piExitCode, NULL);
+  dm__posix_wait_blocking(tPid, piExitCode, &iSig);
   dm__posix_wait_pgid_gone(tPid);
+  if (NULL != piTermSig)
+  {
+    *piTermSig = (iSig > 0) ? iSig : SIGKILL;
+  }
   return;
 }
 
@@ -967,11 +973,12 @@ static bool_t dm__posix_poll_io_step(dm_io dm__posix_io_loop_st *pstLoop, dm_in 
 }
 
 static bool_t dm__posix_try_reap_child(dm_in pid_t tPid, dm_io dm__posix_io_loop_st *pstLoop,
-                                       dm_io dm_proc_res_st *pstRes)
+                                       dm_io dm_proc_res_st *pstRes, dm_out int *piTermSig)
 {
   siginfo_t stSi;
   bool_t bGotOut = DM_FALSE;
   bool_t bGotErr = DM_FALSE;
+  int iTermSig = 0;
 
   memset(&stSi, 0, sizeof(stSi));
   if ((0 != waitid(P_PID, (id_t)tPid, &stSi, WEXITED | WNOHANG | WNOWAIT)) || (stSi.si_pid != tPid))
@@ -994,7 +1001,11 @@ static bool_t dm__posix_try_reap_child(dm_in pid_t tPid, dm_io dm__posix_io_loop
     (void)kill(-tPid, SIGKILL);
     pstRes->bGrandchildReaped = DM_TRUE;
   }
-  dm__posix_wait_blocking(tPid, &pstRes->iExitCode, NULL);
+  dm__posix_wait_blocking(tPid, &pstRes->iExitCode, &iTermSig);
+  if (NULL != piTermSig)
+  {
+    *piTermSig = (iTermSig > 0) ? iTermSig : 0;
+  }
   if (DM_TRUE == pstRes->bGrandchildReaped)
   {
     dm__posix_wait_pgid_gone(tPid);
@@ -1003,7 +1014,7 @@ static bool_t dm__posix_try_reap_child(dm_in pid_t tPid, dm_io dm__posix_io_loop
 }
 
 static void dm__posix_finalize_io(dm_io dm_proc_io_st *pstIo,
-                                  dm_in const dm__posix_io_loop_st *pstLoop,
+                                  dm_in const dm__posix_io_loop_st *pstLoop, dm_in int iTermSig,
                                   dm_io dm_proc_res_st *pstRes)
 {
   pstRes->bTruncated =
@@ -1029,6 +1040,10 @@ static void dm__posix_finalize_io(dm_io dm_proc_io_st *pstIo,
   {
     pstIo->pcErr[pstLoop->stErr.uOutLen] = '\0';
   }
+  if (NULL != pstIo->piTermSignal)
+  {
+    *pstIo->piTermSignal = iTermSig;
+  }
   return;
 }
 
@@ -1043,6 +1058,7 @@ int dm__plat_proc_run_isolated_ex(dm_in const dm_proc_run_ex_st *pstEx, dm_io dm
   uint64 u64LastOutMs = 0u;
   int iRc = DM_FAILD;
   int iRetRc = DM_OK;
+  int iTermSig = 0;
 
   memset(&stCfg, 0, sizeof(stCfg));
   memset(&stSpawn, 0, sizeof(stSpawn));
@@ -1059,6 +1075,10 @@ int dm__plat_proc_run_isolated_ex(dm_in const dm_proc_run_ex_st *pstEx, dm_io dm
 
   if (NULL != pstIo)
   {
+    if (NULL != pstIo->piTermSignal)
+    {
+      *pstIo->piTermSignal = 0;
+    }
     stLoop.stOut.pcOut = pstIo->pcOut;
     stLoop.stOut.uSaveCap =
         dm__posix_calc_save_cap(pstIo->pcOut, pstIo->uOutCap, pstOpt->u32MaxOutBytes, bReserveNul);
@@ -1096,7 +1116,7 @@ int dm__plat_proc_run_isolated_ex(dm_in const dm_proc_run_ex_st *pstEx, dm_io dm
 
     if (DM_TRUE == dm_proc_cancel_is_set(pstOpt->pstCancel))
     {
-      dm__posix_kill_and_reap(stSpawn.tPid, &pstRes->iExitCode);
+      dm__posix_kill_and_reap(stSpawn.tPid, &pstRes->iExitCode, &iTermSig);
       pstRes->bCancelled = DM_TRUE;
       iRetRc = DM_CANCELLED;
       break;
@@ -1111,12 +1131,12 @@ int dm__plat_proc_run_isolated_ex(dm_in const dm_proc_run_ex_st *pstEx, dm_io dm
     }
     if (DM_TRUE == dm_proc_cancel_is_set(pstOpt->pstCancel))
     {
-      dm__posix_kill_and_reap(stSpawn.tPid, &pstRes->iExitCode);
+      dm__posix_kill_and_reap(stSpawn.tPid, &pstRes->iExitCode, &iTermSig);
       pstRes->bCancelled = DM_TRUE;
       iRetRc = DM_CANCELLED;
       break;
     }
-    if (DM_TRUE == dm__posix_try_reap_child(stSpawn.tPid, &stLoop, pstRes))
+    if (DM_TRUE == dm__posix_try_reap_child(stSpawn.tPid, &stLoop, pstRes, &iTermSig))
     {
       break;
     }
@@ -1124,13 +1144,13 @@ int dm__plat_proc_run_isolated_ex(dm_in const dm_proc_run_ex_st *pstEx, dm_io dm
     u64Now = dm__posix_now_ms();
     if ((pstOpt->u32SilenceMs > 0u) && ((u64Now - u64LastOutMs) >= (uint64)pstOpt->u32SilenceMs))
     {
-      dm__posix_kill_and_reap(stSpawn.tPid, &pstRes->iExitCode);
+      dm__posix_kill_and_reap(stSpawn.tPid, &pstRes->iExitCode, &iTermSig);
       pstRes->bSilenceKilled = DM_TRUE;
       break;
     }
     if ((u64Now - u64StartMs) >= (uint64)pstOpt->u32TimeoutMs)
     {
-      dm__posix_kill_and_reap(stSpawn.tPid, &pstRes->iExitCode);
+      dm__posix_kill_and_reap(stSpawn.tPid, &pstRes->iExitCode, &iTermSig);
       pstRes->bTimedOut = DM_TRUE;
       break;
     }
@@ -1139,7 +1159,7 @@ int dm__plat_proc_run_isolated_ex(dm_in const dm_proc_run_ex_st *pstEx, dm_io dm
   dm__posix_close_fd(&stLoop.iInFd);
   dm__posix_close_fd(&stLoop.iOutFd);
   dm__posix_close_fd(&stLoop.iErrFd);
-  dm__posix_finalize_io(pstIo, &stLoop, pstRes);
+  dm__posix_finalize_io(pstIo, &stLoop, iTermSig, pstRes);
   return iRetRc;
 }
 

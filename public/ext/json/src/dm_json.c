@@ -197,16 +197,24 @@ static yyjson_alc dm__json_get_alc(dm_in bool_t bSensitive)
 
 /* ==================== 只读文档解析与 JSON Pointer 查询 ==================== */
 
+typedef struct dm__json_read_cfg
+{
+  size_t uMaxBytes;
+  uint32 u32Flags;
+  bool_t bSensitive;
+} dm__json_read_cfg_st;
+
 static dm_json_doc_t *dm__json_read_impl(dm_in const char *pcText, dm_in size_t uLen,
-                                         dm_in size_t uMaxBytes, dm_in bool_t bSensitive,
+                                         dm_in const dm__json_read_cfg_st *pstCfg,
                                          dm_out int *piErr)
 {
-  size_t uLimit = (0u == uMaxBytes) ? (size_t)DM_JSON_DEFAULT_MAX_BYTES : uMaxBytes;
+  size_t uLimit = (0u == pstCfg->uMaxBytes) ? (size_t)DM_JSON_DEFAULT_MAX_BYTES : pstCfg->uMaxBytes;
   yyjson_alc stAlc;
   yyjson_read_err stErr;
+  yyjson_read_flag uRawFlags = YYJSON_READ_NOFLAG;
   yyjson_doc *pstRaw = NULL;
   dm_json_doc_t *pstDoc = NULL;
-  int iTag = (DM_TRUE == bSensitive) ? DM_MEM_TAG_JSON_SENS : DM_MEM_TAG_JSON;
+  int iTag = (DM_TRUE == pstCfg->bSensitive) ? DM_MEM_TAG_JSON_SENS : DM_MEM_TAG_JSON;
 
   if (NULL != piErr)
   {
@@ -229,10 +237,14 @@ static dm_json_doc_t *dm__json_read_impl(dm_in const char *pcText, dm_in size_t 
     return NULL;
   }
 
-  stAlc = dm__json_get_alc(bSensitive);
+  stAlc = dm__json_get_alc(pstCfg->bSensitive);
   memset(&stErr, 0, sizeof(stErr));
-  /* YYJSON_READ_NOFLAG：严格 RFC 8259，拒绝注释、尾逗号、NaN/Infinity 与非法 UTF-8 */
-  pstRaw = yyjson_read_opts((char *)pcText, uLen, YYJSON_READ_NOFLAG, &stAlc, &stErr);
+  /* 默认 YYJSON_READ_NOFLAG：严格 RFC 8259，拒绝注释、尾逗号、NaN/Infinity 与非法 UTF-8 */
+  if (0u != (pstCfg->u32Flags & DM_JSON_READ_NUMBER_AS_RAW))
+  {
+    uRawFlags |= YYJSON_READ_NUMBER_AS_RAW;
+  }
+  pstRaw = yyjson_read_opts((char *)pcText, uLen, uRawFlags, &stAlc, &stErr);
   if (NULL == pstRaw)
   {
     if (NULL != piErr)
@@ -253,20 +265,36 @@ static dm_json_doc_t *dm__json_read_impl(dm_in const char *pcText, dm_in size_t 
     return NULL;
   }
   pstDoc->pstRaw = pstRaw;
-  pstDoc->bSensitive = bSensitive;
+  pstDoc->bSensitive = pstCfg->bSensitive;
   return pstDoc;
+}
+
+dm_json_doc_t *dm_json_read_opts(dm_in const char *pcText, dm_in size_t uLen,
+                                 dm_in size_t uMaxBytes, dm_in uint32 u32Flags, dm_out int *piErr)
+{
+  dm__json_read_cfg_st stCfg;
+
+  stCfg.uMaxBytes = uMaxBytes;
+  stCfg.u32Flags = u32Flags;
+  stCfg.bSensitive = DM_FALSE;
+  return dm__json_read_impl(pcText, uLen, &stCfg, piErr);
 }
 
 dm_json_doc_t *dm_json_read(dm_in const char *pcText, dm_in size_t uLen, dm_in size_t uMaxBytes,
                             dm_out int *piErr)
 {
-  return dm__json_read_impl(pcText, uLen, uMaxBytes, DM_FALSE, piErr);
+  return dm_json_read_opts(pcText, uLen, uMaxBytes, DM_JSON_READ_DEFAULT, piErr);
 }
 
 dm_json_doc_t *dm_json_read_sensitive(dm_in const char *pcText, dm_in size_t uLen,
                                       dm_in size_t uMaxBytes, dm_out int *piErr)
 {
-  return dm__json_read_impl(pcText, uLen, uMaxBytes, DM_TRUE, piErr);
+  dm__json_read_cfg_st stCfg;
+
+  stCfg.uMaxBytes = uMaxBytes;
+  stCfg.u32Flags = DM_JSON_READ_DEFAULT;
+  stCfg.bSensitive = DM_TRUE;
+  return dm__json_read_impl(pcText, uLen, &stCfg, piErr);
 }
 
 const dm_json_val_t *dm_json_doc_root(dm_in const dm_json_doc_t *pstDoc)
@@ -423,6 +451,8 @@ dm_json_type_et dm_json_val_type(dm_in const dm_json_val_t *pstVal)
     return DM_JSON_ARR;
   case YYJSON_TYPE_OBJ:
     return DM_JSON_OBJ;
+  case YYJSON_TYPE_RAW:
+    return DM_JSON_RAW;
   default:
     return DM_JSON_NONE;
   }
@@ -445,6 +475,25 @@ const char *dm_json_val_str(dm_in const dm_json_val_t *pstVal, dm_out size_t *pu
     *puLen = yyjson_get_len(pstRaw);
   }
   return yyjson_get_str(pstRaw);
+}
+
+const char *dm_json_val_raw(dm_in const dm_json_val_t *pstVal, dm_out size_t *puLen)
+{
+  const yyjson_val *pstRaw = (const yyjson_val *)pstVal;
+
+  if (NULL != puLen)
+  {
+    *puLen = 0u;
+  }
+  if ((NULL == pstRaw) || (!yyjson_is_raw(pstRaw)))
+  {
+    return NULL;
+  }
+  if (NULL != puLen)
+  {
+    *puLen = yyjson_get_len(pstRaw);
+  }
+  return yyjson_get_raw(pstRaw);
 }
 
 bool_t dm_json_val_int(dm_in const dm_json_val_t *pstVal, dm_out int64 *pi64Out)

@@ -667,6 +667,10 @@ static int dm__proc_run_isolated_impl(dm_in const dm_proc_run_ex_st *pstEx,
     {
       *pstIo->puErrLen = 0u;
     }
+    if (NULL != pstIo->piTermSignal)
+    {
+      *pstIo->piTermSignal = 0;
+    }
     if ((NULL != pstIo->pcOut) && (pstIo->uOutCap > 0u))
     {
       pstIo->pcOut[0] = '\0';

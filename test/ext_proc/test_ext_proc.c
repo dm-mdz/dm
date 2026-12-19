@@ -19,6 +19,7 @@
 #include <windows.h>
 #else
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -429,6 +430,21 @@ static int test__helper_exit_fast(void)
   return 0;
 }
 
+static int test__helper_exit_code(dm_in const char *pcCodeArg)
+{
+  long lCode = (NULL != pcCodeArg) ? strtol(pcCodeArg, NULL, 10) : 0;
+
+  return (int)lCode;
+}
+
+#if !defined(_WIN32)
+static int test__helper_self_sigkill(void)
+{
+  (void)raise(SIGKILL);
+  _exit(1);
+}
+#endif
+
 static int test__maybe_run_helper(dm_in int argc, dm_in char **argv)
 {
   if (argc < 2)
@@ -479,6 +495,16 @@ static int test__maybe_run_helper(dm_in int argc, dm_in char **argv)
   {
     return test__helper_exit_fast();
   }
+  if (0 == strcmp(argv[1], "--helper=exit_code"))
+  {
+    return test__helper_exit_code((argc >= 3) ? argv[2] : NULL);
+  }
+#if !defined(_WIN32)
+  if (0 == strcmp(argv[1], "--helper=self_sigkill"))
+  {
+    return test__helper_self_sigkill();
+  }
+#endif
   return -1;
 }
 
@@ -2121,6 +2147,168 @@ static void test__case_dm015_run_isolated_ex(void)
   return;
 }
 
+/* ============================ DM-019 真实终止信号回传 ============================ */
+
+static void test__sub_dm019_normal_and_sigkill(void)
+{
+  const char *apcFastArgs[2];
+  const char *apcExit137Args[3];
+  char acOut[64];
+  test_iso_ex_job_st stJob;
+  int iTermSig = 99;
+
+  /* 1) 正常退出码 0：piTermSignal 清零为 0 */
+  apcFastArgs[0] = "--helper=exit_fast";
+  apcFastArgs[1] = NULL;
+  memset(&stJob, 0, sizeof(stJob));
+  memset(acOut, 0, sizeof(acOut));
+  iTermSig = 99;
+  stJob.stOpt.pcExe = g_acSelfExe;
+  stJob.stOpt.ppcArgs = apcFastArgs;
+  stJob.stIo.pcOut = acOut;
+  stJob.stIo.uOutCap = sizeof(acOut);
+  stJob.stIo.piTermSignal = &iTermSig;
+  test__run_ex_in_worker(&stJob);
+  TEST_CHECK(DM_OK == stJob.iRc);
+  TEST_CHECK(0 == stJob.stRes.iExitCode);
+  TEST_CHECK(0 == iTermSig);
+
+  /* 2) 主动返回退出码 137：iExitCode==137 且 *piTermSignal==0，明确区分正常退出与 SIGKILL */
+  apcExit137Args[0] = "--helper=exit_code";
+  apcExit137Args[1] = "137";
+  apcExit137Args[2] = NULL;
+  memset(&stJob, 0, sizeof(stJob));
+  iTermSig = 99;
+  stJob.stOpt.pcExe = g_acSelfExe;
+  stJob.stOpt.ppcArgs = apcExit137Args;
+  stJob.stIo.piTermSignal = &iTermSig;
+  test__run_ex_in_worker(&stJob);
+  TEST_CHECK(DM_OK == stJob.iRc);
+  TEST_CHECK(137 == stJob.stRes.iExitCode);
+  TEST_CHECK(0 == iTermSig);
+
+  /* 3) piTermSignal == NULL 安全不崩溃 */
+  memset(&stJob, 0, sizeof(stJob));
+  stJob.stOpt.pcExe = g_acSelfExe;
+  stJob.stOpt.ppcArgs = apcExit137Args;
+  stJob.stIo.piTermSignal = NULL;
+  test__run_ex_in_worker(&stJob);
+  TEST_CHECK(DM_OK == stJob.iRc);
+  TEST_CHECK(137 == stJob.stRes.iExitCode);
+
+#if !defined(_WIN32)
+  /* 4) POSIX 子进程自杀 SIGKILL：iExitCode==137 且 *piTermSignal==9 */
+  {
+    const char *apcKillArgs[2];
+
+    apcKillArgs[0] = "--helper=self_sigkill";
+    apcKillArgs[1] = NULL;
+    memset(&stJob, 0, sizeof(stJob));
+    iTermSig = -1;
+    stJob.stOpt.pcExe = g_acSelfExe;
+    stJob.stOpt.ppcArgs = apcKillArgs;
+    stJob.stOpt.u32TimeoutMs = 5000u;
+    stJob.stIo.piTermSignal = &iTermSig;
+    test__run_ex_in_worker(&stJob);
+    TEST_CHECK(DM_OK == stJob.iRc);
+    TEST_CHECK(137 == stJob.stRes.iExitCode);
+    TEST_CHECK(SIGKILL == iTermSig);
+    TEST_CHECK(DM_FALSE == stJob.stRes.bTimedOut);
+    TEST_CHECK(DM_FALSE == stJob.stRes.bSilenceKilled);
+    TEST_CHECK(DM_FALSE == stJob.stRes.bCancelled);
+  }
+#endif
+  return;
+}
+
+static void test__sub_dm019_force_kill_signals(void)
+{
+  const char *apcSleepArgs[3];
+  dm_proc_cancel_st stCancel = DM_PROC_CANCEL_INIT;
+  test_iso_ex_job_st stJob;
+  dm_thread_t stTid;
+  int iTermSig = 0;
+
+  apcSleepArgs[0] = "--helper=sleep_silent";
+  apcSleepArgs[1] = "10000";
+  apcSleepArgs[2] = NULL;
+
+  /* 1) 超时整树强杀：*piTermSignal == 9 */
+  memset(&stJob, 0, sizeof(stJob));
+  iTermSig = -1;
+  stJob.stOpt.pcExe = g_acSelfExe;
+  stJob.stOpt.ppcArgs = apcSleepArgs;
+  stJob.stOpt.u32TimeoutMs = 300u;
+  stJob.stIo.piTermSignal = &iTermSig;
+  test__run_ex_in_worker(&stJob);
+  TEST_CHECK(DM_OK == stJob.iRc);
+  TEST_CHECK(DM_TRUE == stJob.stRes.bTimedOut);
+  TEST_CHECK(137 == stJob.stRes.iExitCode);
+  TEST_CHECK(9 == iTermSig);
+
+  /* 2) 静默整树强杀：*piTermSignal == 9 */
+  memset(&stJob, 0, sizeof(stJob));
+  iTermSig = -1;
+  stJob.stOpt.pcExe = g_acSelfExe;
+  stJob.stOpt.ppcArgs = apcSleepArgs;
+  stJob.stOpt.u32SilenceMs = 300u;
+  stJob.stOpt.u32TimeoutMs = 10000u;
+  stJob.stIo.piTermSignal = &iTermSig;
+  test__run_ex_in_worker(&stJob);
+  TEST_CHECK(DM_OK == stJob.iRc);
+  TEST_CHECK(DM_TRUE == stJob.stRes.bSilenceKilled);
+  TEST_CHECK(9 == iTermSig);
+
+  /* 3) 运行中取消强杀：DM_CANCELLED 且 *piTermSignal == 9 */
+  memset(&stJob, 0, sizeof(stJob));
+  iTermSig = -1;
+  stJob.stOpt.pcExe = g_acSelfExe;
+  stJob.stOpt.ppcArgs = apcSleepArgs;
+  stJob.stOpt.u32TimeoutMs = 10000u;
+  stJob.stOpt.pstCancel = &stCancel;
+  stJob.stIo.piTermSignal = &iTermSig;
+  TEST_CHECK(0 == dm_thread_create(&stTid, test__iso_ex_thread_fn, &stJob));
+  dm_sleep(100u);
+  dm_proc_cancel_set(&stCancel);
+  (void)dm_thread_join(&stTid);
+  TEST_CHECK(DM_CANCELLED == stJob.iRc);
+  TEST_CHECK(DM_TRUE == stJob.stRes.bCancelled);
+  TEST_CHECK(9 == iTermSig);
+
+  /* 4) 启动前预置取消令牌：未拉起子进程，*piTermSignal 清零为 0 */
+  memset(&stJob, 0, sizeof(stJob));
+  iTermSig = 77;
+  stJob.stOpt.pcExe = g_acSelfExe;
+  stJob.stOpt.ppcArgs = apcSleepArgs;
+  stJob.stOpt.u32TimeoutMs = 10000u;
+  stJob.stOpt.pstCancel = &stCancel;
+  stJob.stIo.piTermSignal = &iTermSig;
+  test__run_ex_in_worker(&stJob);
+  TEST_CHECK(DM_CANCELLED == stJob.iRc);
+  TEST_CHECK(DM_TRUE == stJob.stRes.bCancelled);
+  TEST_CHECK(0 == iTermSig);
+
+  /* 5) 强杀路径下 piTermSignal == NULL 安全不崩溃 */
+  memset(&stJob, 0, sizeof(stJob));
+  stJob.stOpt.pcExe = g_acSelfExe;
+  stJob.stOpt.ppcArgs = apcSleepArgs;
+  stJob.stOpt.u32TimeoutMs = 250u;
+  stJob.stIo.piTermSignal = NULL;
+  test__run_ex_in_worker(&stJob);
+  TEST_CHECK(DM_OK == stJob.iRc);
+  TEST_CHECK(DM_TRUE == stJob.stRes.bTimedOut);
+  TEST_CHECK(137 == stJob.stRes.iExitCode);
+  return;
+}
+
+static void test__case_dm019_term_signal(void)
+{
+  TEST_CASE("TC-DM-019 piTermSignal (exit 0, exit 137 vs SIGKILL, timeout/silence/cancel, NULL)");
+  test__sub_dm019_normal_and_sigkill();
+  test__sub_dm019_force_kill_signals();
+  return;
+}
+
 /* ============================ 主入口 ============================ */
 
 int main(int argc, char **argv)
@@ -2192,6 +2380,10 @@ int main(int argc, char **argv)
   if ((NULL == pcCase) || (0 == strcmp(pcCase, "dm015_run_isolated_ex")))
   {
     test__case_dm015_run_isolated_ex();
+  }
+  if ((NULL == pcCase) || (0 == strcmp(pcCase, "dm019_term_signal")))
+  {
+    test__case_dm019_term_signal();
   }
 
   /* 排空共享定时器的异步 close 回调并关闭默认 loop，确保 0 句柄与 0 字节泄漏 */

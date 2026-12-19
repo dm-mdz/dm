@@ -89,6 +89,8 @@ typedef struct dm_http_resp
   uint32 u32ExtraHdrCount;                /* 额外响应头数量（pastExtraHdrs==NULL 时须为 0） */
   const void *pvBody;                     /* 响应体只读指针（u32BodyLen==0 时可 NULL） */
   uint32 u32BodyLen;                      /* 响应体字节数 */
+  bool_t bForceClose; /* DM_TRUE=发完响应带 Connection: close 并主动关连接；DM_FALSE=沿用请求
+                         Keep-Alive */
 } dm_http_resp_st;
 
 /* 设置 HTTP/WS 限额与安全策略（NULL 恢复默认） */

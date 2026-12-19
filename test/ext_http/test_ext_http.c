@@ -77,6 +77,8 @@ typedef struct test__cli_buf
   int iDone;
   int iErr;
   int iCloseWhenReady;
+  int iShutWrAfterSend;
+  dm_shutdown_st stShutdown;
   uint64 u64OpenMs;
   uint64 u64CloseMs;
 } test__cli_buf_st;
@@ -84,6 +86,7 @@ typedef struct test__cli_buf
 typedef struct test__cli_write
 {
   dm_write_st stReq;
+  test__cli_buf_st *pstCli;
   uint8 *pu8Data;
 } test__cli_write_st;
 
@@ -100,15 +103,29 @@ static void test__cli_on_alloc(dm_in dm_handle_st *pstHandle, dm_in size_t uSugg
   return;
 }
 
+static void test__cli_on_shutdown(dm_in dm_shutdown_st *pstReq, dm_in int iStatus)
+{
+  (void)pstReq;
+  (void)iStatus;
+}
+
 static void test__cli_on_write(dm_in dm_write_st *pstReq, dm_in int iStatus)
 {
   test__cli_write_st *pstW = (test__cli_write_st *)pstReq->data;
+  test__cli_buf_st *pstCli = NULL;
 
   (void)iStatus;
   if (NULL != pstW)
   {
+    pstCli = pstW->pstCli;
     dm_free(pstW->pu8Data);
     dm_free(pstW);
+    if ((NULL != pstCli) && (0 != pstCli->iShutWrAfterSend) &&
+        (!dm_is_closing((dm_handle_st *)&pstCli->stTcp)))
+    {
+      pstCli->iShutWrAfterSend = 0;
+      (void)dm_shutdown(&pstCli->stShutdown, (dm_stream_st *)&pstCli->stTcp, test__cli_on_shutdown);
+    }
   }
   return;
 }
@@ -123,6 +140,7 @@ static void test__cli_send_raw(test__cli_buf_st *pstCli, const uint8 *pu8Data, u
     return;
   }
   memset(pstW, 0, sizeof(*pstW));
+  pstW->pstCli = pstCli;
   pstW->pu8Data = (uint8 *)dm_malloc((size_t)u32Len);
   if (NULL == pstW->pu8Data)
   {
@@ -1080,6 +1098,7 @@ static void test__tc_v350_stream_headers_and_bound_port(void)
 /* ---- DM-016: Host 透出、dm_http_reply_ex 自定义头与安全拦截、5 状态码短语、dm_ext_http_reset ----
  */
 static char g_acV352HostSeen[128];
+static char g_acV352Hdr15Seen[64];
 static uint32 g_u32V352HdrCount = 0u;
 static int g_iV352NegAllPass = 0;
 
@@ -1096,6 +1115,8 @@ static void test__v352_check_reply_ex_negatives(dm_in dm_conn_id_t u64ConnID)
   static const dm_http_hdr_kv_st s_astDupClLo[] = {{"content-length", "0"}};
   static const dm_http_hdr_kv_st s_astDupTe[] = {{"Transfer-Encoding", "chunked"}};
   static const dm_http_hdr_kv_st s_astDupConn[] = {{"CONNECTION", "keep-alive"}};
+  static const dm_http_hdr_kv_st s_astDupCt[] = {{"Content-Type", "text/html"}};
+  static const dm_http_hdr_kv_st s_astDupCtLo[] = {{"content-type", "application/json"}};
   static const dm_http_hdr_kv_st s_astEmptyName[] = {{"", "v"}};
   static const dm_http_hdr_kv_st s_astNullVal[] = {{"X-Null", NULL}};
   dm_http_resp_st stResp;
@@ -1141,6 +1162,10 @@ static void test__v352_check_reply_ex_negatives(dm_in dm_conn_id_t u64ConnID)
   iOk = iOk && (DM_INVALID == dm_http_reply_ex(u64ConnID, &stResp));
   stResp.pastExtraHdrs = s_astDupConn;
   iOk = iOk && (DM_INVALID == dm_http_reply_ex(u64ConnID, &stResp));
+  stResp.pastExtraHdrs = s_astDupCt;
+  iOk = iOk && (DM_INVALID == dm_http_reply_ex(u64ConnID, &stResp));
+  stResp.pastExtraHdrs = s_astDupCtLo;
+  iOk = iOk && (DM_INVALID == dm_http_reply_ex(u64ConnID, &stResp));
 
   stResp.pastExtraHdrs = NULL;
   stResp.u32ExtraHdrCount = 0u;
@@ -1174,11 +1199,20 @@ static void test__v352_http_cb(dm_in const dm_http_req_st *pstReq, dm_io void *p
 {
   const char *pcHost = dm_http_req_header_get(pstReq, "Host");
   const char *pcHostLo = dm_http_req_header_get(pstReq, "host");
+  const char *pcH15 = dm_http_req_header_get(pstReq, "X-H-15");
   dm_http_resp_st stResp;
 
   (void)pvUser;
   memset(&stResp, 0, sizeof(stResp));
   g_u32V352HdrCount = pstReq->u32HeaderCount;
+  if (NULL != pcH15)
+  {
+    (void)snprintf(g_acV352Hdr15Seen, sizeof(g_acV352Hdr15Seen), "%s", pcH15);
+  }
+  else
+  {
+    g_acV352Hdr15Seen[0] = '\0';
+  }
   if ((NULL != pcHost) && (pcHost == pcHostLo))
   {
     (void)snprintf(g_acV352HostSeen, sizeof(g_acV352HostSeen), "%s", pcHost);
@@ -1295,8 +1329,9 @@ static void test__tc_dm_016_v352_http_ex(void)
     test__cli_free(&stCli);
   }
 
-  /* 4) 16 个 X- 头 + Host 不超 DM_HTTP_CUSTOM_HDR_MAX 且 Host 仍可命中 */
+  /* 4) 16 个 X- 头 + Host 共 17 槽不截断第 16 个自定义头且 Host 可命中 */
   g_acV352HostSeen[0] = '\0';
+  g_acV352Hdr15Seen[0] = '\0';
   g_u32V352HdrCount = 0u;
   {
     char acMany[1024];
@@ -1320,7 +1355,8 @@ static void test__tc_dm_016_v352_http_ex(void)
     }
     test__cli_run_once(u16Port, (const uint8 *)acMany, (uint32)uOff, 1, 0u, &stCli);
     TEST_CHECK(0 == strcmp(g_acV352HostSeen, "localhost:9090"));
-    TEST_CHECK(DM_HTTP_CUSTOM_HDR_MAX == g_u32V352HdrCount);
+    TEST_CHECK(0 == strcmp(g_acV352Hdr15Seen, "v15"));
+    TEST_CHECK((DM_HTTP_CUSTOM_HDR_MAX + 1u) == g_u32V352HdrCount);
     TEST_CHECK((NULL != stCli.pu8Rx) &&
                (NULL != strstr((const char *)stCli.pu8Rx, "\r\n\r\nlocalhost:9090")));
     test__cli_free(&stCli);
@@ -1351,6 +1387,242 @@ static void test__tc_dm_016_v352_http_ex(void)
   return;
 }
 
+/* ---- DM-018: 异步 dm_queue_work 防 Slowloris/SHUT_WR、重复 Host 400、bForceClose、Win32 413 ----
+ */
+typedef struct test__v353_async_job
+{
+  dm_work_st stWork;
+  dm_conn_id_t u64ConnID;
+  uint32 u32DelayMs;
+} test__v353_async_job_st;
+
+static uint32 g_u32V353EchoHits = 0u;
+static uint32 g_u32V353AsyncHits = 0u;
+
+static void test__v353_work_cb(dm_in dm_work_st *pstReq)
+{
+  test__v353_async_job_st *pstJob = (test__v353_async_job_st *)pstReq->data;
+
+  if (NULL != pstJob)
+  {
+    dm_sleep(pstJob->u32DelayMs);
+  }
+}
+
+static void test__v353_after_work_cb(dm_in dm_work_st *pstReq, dm_in int iStatus)
+{
+  test__v353_async_job_st *pstJob = (test__v353_async_job_st *)pstReq->data;
+  dm_http_resp_st stResp;
+
+  (void)iStatus;
+  if (NULL == pstJob)
+  {
+    return;
+  }
+  memset(&stResp, 0, sizeof(stResp));
+  stResp.iStatus = 200;
+  stResp.pcContentType = "text/plain";
+  stResp.pvBody = "async-ok";
+  stResp.u32BodyLen = 8u;
+  stResp.bForceClose = DM_FALSE;
+  (void)dm_http_reply_ex(pstJob->u64ConnID, &stResp);
+  dm_free(pstJob);
+}
+
+static void test__v353_http_cb(dm_in const dm_http_req_st *pstReq, dm_io void *pvUser)
+{
+  (void)pvUser;
+  if (0 == strcmp(pstReq->pcPath, "/v353/async"))
+  {
+    test__v353_async_job_st *pstJob =
+        (test__v353_async_job_st *)dm_malloc(sizeof(test__v353_async_job_st));
+    if (NULL == pstJob)
+    {
+      (void)dm_http_reply(pstReq->u64ConnID, 500, "text/plain", "oom", 3u);
+      return;
+    }
+    memset(pstJob, 0, sizeof(*pstJob));
+    pstJob->u64ConnID = pstReq->u64ConnID;
+    pstJob->u32DelayMs = 450u;
+    pstJob->stWork.data = pstJob;
+    g_u32V353AsyncHits++;
+    if (DM_SUCCESS != dm_queue_work(dm_default_loop(), &pstJob->stWork, test__v353_work_cb,
+                                    test__v353_after_work_cb))
+    {
+      dm_free(pstJob);
+      (void)dm_http_reply(pstReq->u64ConnID, 500, "text/plain", "queue-fail", 10u);
+    }
+    return;
+  }
+  if (0 == strcmp(pstReq->pcPath, "/v353/force-close"))
+  {
+    dm_http_resp_st stResp;
+    memset(&stResp, 0, sizeof(stResp));
+    stResp.iStatus = 200;
+    stResp.pcContentType = "text/plain";
+    stResp.pvBody = "bye-now";
+    stResp.u32BodyLen = 7u;
+    stResp.bForceClose = DM_TRUE;
+    (void)dm_http_reply_ex(pstReq->u64ConnID, &stResp);
+    return;
+  }
+  g_u32V353EchoHits++;
+  (void)dm_http_reply(pstReq->u64ConnID, 200, "text/plain", "echo-ok", 7u);
+}
+
+static void test__tc_dm_018_v353_http_fixes(void)
+{
+  dm_http_opt_st stOpt;
+  test__cli_buf_st stCli;
+  struct sockaddr_in stAddr;
+  uint16 u16Port = 0u;
+
+  TEST_CASE("DM-018: async queue_work >timeout & SHUT_WR, dup Host 400, bForceClose, 413 body");
+  memset(&stOpt, 0, sizeof(stOpt));
+  stOpt.u32HeaderTimeoutMs = 250u;
+  stOpt.u32MaxBodyBytes = 4096u;
+  stOpt.bLocalhostOnly = DM_TRUE;
+  TEST_CHECK(DM_OK == dm_http_config_set(&stOpt));
+  TEST_CHECK(DM_OK == dm_link_init());
+  TEST_CHECK(DM_OK == dm_ext_http_register());
+  TEST_CHECK(DM_OK == dm_http_route("/v353", test__v353_http_cb, NULL));
+  TEST_CHECK(DM_OK == dm_link_listen(DM_LINK_PROTO_HTTP, "127.0.0.1", 0u));
+  u16Port = dm_http_last_bound_port();
+  TEST_CHECK(u16Port > 0u);
+
+  /* 1) 异步 dm_queue_work 延迟 450ms > 250ms 慢头阈值不被杀，且同连接可续发第 2 请求 */
+  g_u32V353AsyncHits = 0u;
+  g_u32V353EchoHits = 0u;
+  {
+    static const char s_acReq1[] = "GET /v353/async HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+    static const char s_acReq2[] =
+        "GET /v353/echo HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    memset(&stCli, 0, sizeof(stCli));
+    stCli.pu8Send = (uint8 *)s_acReq1;
+    stCli.u32SendLen = (uint32)(sizeof(s_acReq1) - 1u);
+    stCli.iWaitEof = 1;
+    (void)dm_ip4_addr("127.0.0.1", (int)u16Port, &stAddr);
+    (void)dm_tcp_init(dm_default_loop(), &stCli.stTcp);
+    stCli.stConn.data = &stCli;
+    (void)dm_tcp_connect(&stCli.stConn, &stCli.stTcp, (const struct sockaddr *)&stAddr,
+                         test__cli_on_connect);
+    while ((0 == stCli.iDone) &&
+           ((NULL == stCli.pu8Rx) || (NULL == strstr((const char *)stCli.pu8Rx, "async-ok"))))
+    {
+      (void)dm_run(dm_default_loop(), DM_RUN_ONCE);
+    }
+    TEST_CHECK((0 == stCli.iDone) && (NULL != stCli.pu8Rx) &&
+               (NULL != strstr((const char *)stCli.pu8Rx, "Connection: keep-alive\r\n")) &&
+               (NULL != strstr((const char *)stCli.pu8Rx, "async-ok")));
+    test__cli_send_raw(&stCli, (const uint8 *)s_acReq2, (uint32)(sizeof(s_acReq2) - 1u));
+    while (0 == stCli.iDone)
+    {
+      (void)dm_run(dm_default_loop(), DM_RUN_ONCE);
+    }
+    TEST_CHECK((1u == g_u32V353AsyncHits) && (1u == g_u32V353EchoHits));
+    TEST_CHECK((NULL != stCli.pu8Rx) && (NULL != strstr((const char *)stCli.pu8Rx, "echo-ok")));
+    test__cli_free(&stCli);
+  }
+
+  /* 2) 同包管线化：异步请求 + 后续请求，异步回复后自动续解析第 2 请求 */
+  g_u32V353AsyncHits = 0u;
+  g_u32V353EchoHits = 0u;
+  {
+    const char *pcPipe = "GET /v353/async HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+                         "GET /v353/echo HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    test__cli_run_once(u16Port, (const uint8 *)pcPipe, (uint32)strlen(pcPipe), 1, 0u, &stCli);
+    TEST_CHECK((1u == g_u32V353AsyncHits) && (1u == g_u32V353EchoHits));
+    TEST_CHECK((NULL != stCli.pu8Rx) && (NULL != strstr((const char *)stCli.pu8Rx, "async-ok")) &&
+               (NULL != strstr((const char *)stCli.pu8Rx, "echo-ok")));
+    test__cli_free(&stCli);
+  }
+
+  /* 3) 异步回包期间客户端立刻 SHUT_WR (UV_EOF) 半关闭，仍能完整收到延迟响应与 EOF */
+  {
+    static const char s_acHalf[] = "GET /v353/async HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+    memset(&stCli, 0, sizeof(stCli));
+    stCli.pu8Send = (uint8 *)s_acHalf;
+    stCli.u32SendLen = (uint32)(sizeof(s_acHalf) - 1u);
+    stCli.iWaitEof = 1;
+    stCli.iShutWrAfterSend = 1;
+    (void)dm_ip4_addr("127.0.0.1", (int)u16Port, &stAddr);
+    (void)dm_tcp_init(dm_default_loop(), &stCli.stTcp);
+    stCli.stConn.data = &stCli;
+    (void)dm_tcp_connect(&stCli.stConn, &stCli.stTcp, (const struct sockaddr *)&stAddr,
+                         test__cli_on_connect);
+    while (0 == stCli.iDone)
+    {
+      (void)dm_run(dm_default_loop(), DM_RUN_ONCE);
+    }
+    TEST_CHECK(DM_EOF == stCli.iErr);
+    TEST_CHECK((NULL != stCli.pu8Rx) && (NULL != strstr((const char *)stCli.pu8Rx, "200 OK")) &&
+               (NULL != strstr((const char *)stCli.pu8Rx, "Connection: close\r\n")) &&
+               (NULL != strstr((const char *)stCli.pu8Rx, "\r\n\r\nasync-ok")));
+    test__cli_free(&stCli);
+  }
+
+  /* 4) 重复 Host 头（含大小写混合）立即拒收 400 Bad Request，不命中路由 */
+  g_u32V353EchoHits = 0u;
+  {
+    const char *pcDup1 = "GET /v353/echo HTTP/1.1\r\nHost: evil.com\r\nHost: 127.0.0.1\r\n\r\n";
+    const char *pcDup2 = "GET /v353/echo HTTP/1.1\r\nHost: 127.0.0.1\r\nhost: 127.0.0.1\r\n\r\n";
+    test__cli_run_once(u16Port, (const uint8 *)pcDup1, (uint32)strlen(pcDup1), 1, 0u, &stCli);
+    TEST_CHECK((NULL != stCli.pu8Rx) &&
+               (NULL != strstr((const char *)stCli.pu8Rx, "400 Bad Request")));
+    test__cli_free(&stCli);
+
+    test__cli_run_once(u16Port, (const uint8 *)pcDup2, (uint32)strlen(pcDup2), 1, 0u, &stCli);
+    TEST_CHECK((NULL != stCli.pu8Rx) &&
+               (NULL != strstr((const char *)stCli.pu8Rx, "400 Bad Request")));
+    test__cli_free(&stCli);
+    TEST_CHECK(0u == g_u32V353EchoHits);
+  }
+
+  /* 5) bForceClose=DM_TRUE 即使请求带 keep-alive 也回 Connection: close 并主动关连读到 EOF */
+  {
+    const char *pcFc = "GET /v353/force-close HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                       "Connection: keep-alive\r\n\r\n";
+    uint64 u64Elapsed = 0u;
+    test__cli_run_once(u16Port, (const uint8 *)pcFc, (uint32)strlen(pcFc), 1, 0u, &stCli);
+    u64Elapsed = stCli.u64CloseMs - stCli.u64OpenMs;
+    TEST_CHECK(DM_EOF == stCli.iErr);
+    TEST_CHECK(u64Elapsed < 200u);
+    TEST_CHECK((NULL != stCli.pu8Rx) && (NULL != strstr((const char *)stCli.pu8Rx, "200 OK")) &&
+               (NULL != strstr((const char *)stCli.pu8Rx, "Connection: close\r\n")) &&
+               (NULL != strstr((const char *)stCli.pu8Rx, "\r\n\r\nbye-now")));
+    test__cli_free(&stCli);
+  }
+
+  /* 6) 真实大包体 413 拒收（发送 128KB 负载 > 4KB 上限），经 dm_shutdown 半关闭仍拿到完整 413 */
+  {
+    char acHdr[256];
+    size_t uBodyLen = 128u * 1024u;
+    int iHdrLen = snprintf(acHdr, sizeof(acHdr),
+                           "POST /v353/echo HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                           "Content-Length: %zu\r\n\r\n",
+                           uBodyLen);
+    uint8 *pu8Req = (uint8 *)dm_malloc((size_t)iHdrLen + uBodyLen);
+    TEST_CHECK(NULL != pu8Req);
+    if (NULL != pu8Req)
+    {
+      memcpy(pu8Req, acHdr, (size_t)iHdrLen);
+      memset(pu8Req + iHdrLen, 'B', uBodyLen);
+      test__cli_run_once(u16Port, pu8Req, (uint32)((size_t)iHdrLen + uBodyLen), 1, 0u, &stCli);
+      TEST_CHECK((NULL != stCli.pu8Rx) &&
+                 (NULL != strstr((const char *)stCli.pu8Rx, "HTTP/1.1 413 Payload Too Large")) &&
+                 (NULL != strstr((const char *)stCli.pu8Rx, "\r\n\r\nPayload Too Large")));
+      test__cli_free(&stCli);
+      dm_free(pu8Req);
+    }
+  }
+
+  TEST_CHECK(DM_OK == dm_http_config_set(NULL));
+  dm_link_fini();
+  (void)dm_run(dm_default_loop(), DM_RUN_DEFAULT);
+  TEST_CHECK(DM_OK == dm_ext_http_reset());
+  TEST_CHECK(0u == test__mod_live_bytes());
+}
+
 int main(void)
 {
 #if !defined(_WIN32)
@@ -1364,6 +1636,7 @@ int main(void)
   test__tc_redteam_regressions();
   test__tc_v350_stream_headers_and_bound_port();
   test__tc_dm_016_v352_http_ex();
+  test__tc_dm_018_v353_http_fixes();
 
   TEST_CHECK(0 == dm_loop_close(dm_default_loop()));
   dm_mem_dump();

@@ -91,12 +91,14 @@ typedef struct dm_proc_run_ex
 /* 分离的 stdout / stderr 输出缓冲描述 */
 typedef struct dm_proc_io
 {
-  char *pcOut;      /* stdout 接收缓冲（可 NULL 表示丢弃） */
-  size_t uOutCap;   /* pcOut 容量（含末尾 '\0'） */
-  size_t *puOutLen; /* 实际写入 stdout 字节数（可 NULL） */
-  char *pcErr;      /* stderr 接收缓冲（pstOpt->bMergeStderr==DM_FALSE 时独立采集，可 NULL） */
-  size_t uErrCap;   /* pcErr 容量（含末尾 '\0'） */
-  size_t *puErrLen; /* 实际写入 stderr 字节数（可 NULL） */
+  char *pcOut;       /* stdout 接收缓冲（可 NULL 表示丢弃） */
+  size_t uOutCap;    /* pcOut 容量（含末尾 '\0'） */
+  size_t *puOutLen;  /* 实际写入 stdout 字节数（可 NULL） */
+  char *pcErr;       /* stderr 接收缓冲（pstOpt->bMergeStderr==DM_FALSE 时独立采集，可 NULL） */
+  size_t uErrCap;    /* pcErr 容量（含末尾 '\0'） */
+  size_t *puErrLen;  /* 实际写入 stderr 字节数（可 NULL） */
+  int *piTermSignal; /* 可选：真实终止信号号（正常退出 0；信号/超时/取消强杀填信号号如 9，可 NULL）
+                      */
 } dm_proc_io_st;
 
 /* 扩展同步隔离执行（支持 PATH/继承环境/stdin/独立 stderr，仅限工作线程调用） */

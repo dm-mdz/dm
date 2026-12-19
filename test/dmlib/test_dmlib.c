@@ -980,10 +980,10 @@ static void test_os_argv_utf8(dm_in int iMainArgc, dm_in char **ppcMainArgv)
 
 static void test_version(void)
 {
-  TEST_CASE("version: dm_version_string() == 3.5.2 and DM_VERSION_HEX == 0x030502");
-  TEST_CHECK(0 == strcmp(dm_version_string(), "3.5.2"));
-  TEST_CHECK(0x030502u == dm_version());
-  TEST_CHECK(0x030502u == dm_version_hex());
+  TEST_CASE("version: dm_version_string() == 3.5.3 and DM_VERSION_HEX == 0x030503");
+  TEST_CHECK(0 == strcmp(dm_version_string(), "3.5.3"));
+  TEST_CHECK(0x030503u == dm_version());
+  TEST_CHECK(0x030503u == dm_version_hex());
   return;
 }
 
