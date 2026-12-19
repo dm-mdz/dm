@@ -29,6 +29,7 @@ int dm__posix_map_errno(dm_in int iSysErr);
 void dm__posix_close_extra_fds(dm_in int iKeepFd);
 void dm__posix_lift_fd(dm_io int *piFd);
 void dm__posix_clear_cloexec(dm_in int iFd);
+char **dm__posix_host_environ(void);
 void dm__posix_free_env(dm_io dm__posix_env_st *pstEnv);
 int dm__posix_build_env(dm_in const char *const *ppcInEnv, dm_in bool_t bEnsureTerm,
                         dm_in int iMemTag, dm_out dm__posix_env_st *pstOut);

@@ -232,6 +232,396 @@ static void test_tc_dm_021_json_sensitive_zeroize(void)
   return;
 }
 
+static void test_tc_dm_022_json_dom_readonly(void)
+{
+  static const char s_acDom[] = "{\"n\":null,\"bt\":true,\"bf\":false,\"neg\":-9007199254740993,"
+                                "\"pos\":42,\"big\":18446744073709551615,\"dbl\":3.25,"
+                                "\"str\":\"hello\",\"nul\":\"a\\u0000b\",\"empty_s\":\"\","
+                                "\"arr\":[10,\"two\",true,null],\"empty_a\":[],"
+                                "\"obj\":{\"k1\":1,\"k2\":\"v2\"},\"empty_o\":{}}";
+  dm_json_doc_t *pstDoc = NULL;
+  const dm_json_val_t *pstRoot = NULL;
+  const dm_json_val_t *pstVal = NULL;
+  const dm_json_val_t *pstArr = NULL;
+  const dm_json_val_t *pstObj = NULL;
+  const char *pcStr = NULL;
+  const char *pcKey = NULL;
+  size_t uLen = 0u;
+  size_t uKeyLen = 0u;
+  int64 i64Val = 0;
+  uint64 u64Val = 0u;
+  double dVal = 0.0;
+  bool_t bVal = DM_FALSE;
+  int iErr = DM_OK;
+  dm_json_obj_iter_st stIt;
+  size_t uCount = 0u;
+
+  pstDoc = dm_json_read(s_acDom, sizeof(s_acDom) - 1u, 0u, &iErr);
+  TEST_CHECK((NULL != pstDoc) && (DM_OK == iErr), "TC-DM-022: read DOM json");
+  pstRoot = dm_json_doc_root(pstDoc);
+  TEST_CHECK(DM_JSON_OBJ == dm_json_val_type(pstRoot), "TC-DM-022: root type OBJ");
+  TEST_CHECK(14u == dm_json_obj_size(pstRoot), "TC-DM-022: root obj size 14");
+
+  /* 1) 全类型判定与标量取值 */
+  TEST_CHECK(DM_JSON_NULL == dm_json_val_type(dm_json_obj_get(pstRoot, "n")),
+             "TC-DM-022: type NULL");
+  pstVal = dm_json_obj_get(pstRoot, "bt");
+  TEST_CHECK(DM_JSON_BOOL == dm_json_val_type(pstVal), "TC-DM-022: type BOOL true");
+  TEST_CHECK((DM_TRUE == dm_json_val_bool(pstVal, &bVal)) && (DM_TRUE == bVal),
+             "TC-DM-022: val_bool true");
+  pstVal = dm_json_obj_get(pstRoot, "bf");
+  TEST_CHECK((DM_TRUE == dm_json_val_bool(pstVal, &bVal)) && (DM_FALSE == bVal),
+             "TC-DM-022: val_bool false");
+
+  pstVal = dm_json_obj_get(pstRoot, "neg");
+  TEST_CHECK(DM_JSON_INT == dm_json_val_type(pstVal), "TC-DM-022: type INT");
+  TEST_CHECK((DM_TRUE == dm_json_val_int(pstVal, &i64Val)) && (-9007199254740993LL == i64Val),
+             "TC-DM-022: val_int negative");
+  TEST_CHECK(DM_FALSE == dm_json_val_u64(pstVal, &u64Val), "TC-DM-022: negative rejects u64");
+
+  pstVal = dm_json_obj_get(pstRoot, "pos");
+  TEST_CHECK(DM_JSON_UINT == dm_json_val_type(pstVal), "TC-DM-022: type UINT");
+  TEST_CHECK((DM_TRUE == dm_json_val_int(pstVal, &i64Val)) && (42LL == i64Val),
+             "TC-DM-022: pos as int64");
+  TEST_CHECK((DM_TRUE == dm_json_val_u64(pstVal, &u64Val)) && (42ULL == u64Val),
+             "TC-DM-022: pos as u64");
+
+  pstVal = dm_json_obj_get(pstRoot, "big");
+  TEST_CHECK(DM_JSON_UINT == dm_json_val_type(pstVal), "TC-DM-022: type UINT64_MAX");
+  TEST_CHECK((DM_TRUE == dm_json_val_u64(pstVal, &u64Val)) && (18446744073709551615ULL == u64Val),
+             "TC-DM-022: val_u64 UINT64_MAX");
+  TEST_CHECK(DM_FALSE == dm_json_val_int(pstVal, &i64Val), "TC-DM-022: UINT64_MAX rejects int64");
+
+  pstVal = dm_json_obj_get(pstRoot, "dbl");
+  TEST_CHECK(DM_JSON_REAL == dm_json_val_type(pstVal), "TC-DM-022: type REAL");
+  TEST_CHECK((DM_TRUE == dm_json_val_double(pstVal, &dVal)) && (fabs(dVal - 3.25) < 1e-9),
+             "TC-DM-022: val_double 3.25");
+  TEST_CHECK(DM_FALSE == dm_json_val_int(pstVal, &i64Val), "TC-DM-022: real rejects int");
+  TEST_CHECK((DM_TRUE == dm_json_val_double(dm_json_obj_get(pstRoot, "pos"), &dVal)) &&
+                 (fabs(dVal - 42.0) < 1e-9),
+             "TC-DM-022: int as double");
+
+  /* 2) 字符串含嵌入式 \u0000 精确串长与 puLen==NULL */
+  pstVal = dm_json_obj_get(pstRoot, "str");
+  TEST_CHECK(DM_JSON_STR == dm_json_val_type(pstVal), "TC-DM-022: type STR");
+  pcStr = dm_json_val_str(pstVal, NULL);
+  TEST_CHECK((NULL != pcStr) && (0 == strcmp(pcStr, "hello")), "TC-DM-022: val_str puLen=NULL");
+
+  pstVal = dm_json_obj_get(pstRoot, "nul");
+  pcStr = dm_json_val_str(pstVal, &uLen);
+  TEST_CHECK((NULL != pcStr) && (3u == uLen) && (0 == memcmp(pcStr, "a\0b", 3u)),
+             "TC-DM-022: embedded NUL string length == 3");
+
+  pstVal = dm_json_obj_get(pstRoot, "empty_s");
+  uLen = 99u;
+  pcStr = dm_json_val_str(pstVal, &uLen);
+  TEST_CHECK((NULL != pcStr) && (0u == uLen) && ('\0' == pcStr[0]), "TC-DM-022: empty str len 0");
+
+  uLen = 77u;
+  TEST_CHECK((NULL == dm_json_val_str(dm_json_obj_get(pstRoot, "pos"), &uLen)) && (0u == uLen),
+             "TC-DM-022: non-str returns NULL and zeroes len");
+  TEST_CHECK(NULL == dm_json_obj_get(pstRoot, "missing_key"), "TC-DM-022: missing key NULL");
+
+  /* 3) 数组大小、下标访问、空数组与越界 */
+  pstArr = dm_json_obj_get(pstRoot, "arr");
+  TEST_CHECK(DM_JSON_ARR == dm_json_val_type(pstArr), "TC-DM-022: type ARR");
+  TEST_CHECK(4u == dm_json_arr_size(pstArr), "TC-DM-022: arr size 4");
+  TEST_CHECK((DM_TRUE == dm_json_val_int(dm_json_arr_get(pstArr, 0u), &i64Val)) && (10LL == i64Val),
+             "TC-DM-022: arr[0] == 10");
+  TEST_CHECK(0 == strcmp(dm_json_val_str(dm_json_arr_get(pstArr, 1u), NULL), "two"),
+             "TC-DM-022: arr[1] == two");
+  TEST_CHECK(DM_JSON_NULL == dm_json_val_type(dm_json_arr_get(pstArr, 3u)),
+             "TC-DM-022: arr[3] == null");
+  TEST_CHECK(NULL == dm_json_arr_get(pstArr, 4u), "TC-DM-022: arr out-of-bounds NULL");
+  TEST_CHECK(NULL == dm_json_arr_get(pstArr, SIZE_MAX), "TC-DM-022: arr SIZE_MAX NULL");
+  TEST_CHECK(0u == dm_json_arr_size(dm_json_obj_get(pstRoot, "empty_a")),
+             "TC-DM-022: empty arr size 0");
+  TEST_CHECK(NULL == dm_json_arr_get(dm_json_obj_get(pstRoot, "empty_a"), 0u),
+             "TC-DM-022: empty arr get(0) NULL");
+  TEST_CHECK(0u == dm_json_arr_size(pstRoot), "TC-DM-022: obj passed to arr_size -> 0");
+  TEST_CHECK(NULL == dm_json_arr_get(pstRoot, 0u), "TC-DM-022: obj passed to arr_get -> NULL");
+
+  /* 4) 对象遍历（正常、空对象、非对象、可选输出参数 NULL） */
+  pstObj = dm_json_obj_get(pstRoot, "obj");
+  TEST_CHECK(2u == dm_json_obj_size(pstObj), "TC-DM-022: nested obj size 2");
+  dm_json_obj_iter_init(pstObj, &stIt);
+  TEST_CHECK(DM_TRUE == dm_json_obj_iter_next(&stIt, &pcKey, &uKeyLen, &pstVal),
+             "TC-DM-022: iter 1st");
+  TEST_CHECK((2u == uKeyLen) && (0 == strcmp(pcKey, "k1")) &&
+                 (DM_TRUE == dm_json_val_int(pstVal, &i64Val)) && (1LL == i64Val),
+             "TC-DM-022: iter k1=1");
+  TEST_CHECK(DM_TRUE == dm_json_obj_iter_next(&stIt, &pcKey, &uKeyLen, &pstVal),
+             "TC-DM-022: iter 2nd");
+  TEST_CHECK((2u == uKeyLen) && (0 == strcmp(pcKey, "k2")) &&
+                 (0 == strcmp(dm_json_val_str(pstVal, NULL), "v2")),
+             "TC-DM-022: iter k2=v2");
+  TEST_CHECK(DM_FALSE == dm_json_obj_iter_next(&stIt, &pcKey, &uKeyLen, &pstVal),
+             "TC-DM-022: iter exhausted");
+  TEST_CHECK((NULL == pcKey) && (0u == uKeyLen) && (NULL == pstVal),
+             "TC-DM-022: iter exhausted clears outputs");
+
+  dm_json_obj_iter_init(pstObj, &stIt);
+  uCount = 0u;
+  while (DM_TRUE == dm_json_obj_iter_next(&stIt, NULL, NULL, NULL))
+  {
+    uCount++;
+  }
+  TEST_CHECK(2u == uCount, "TC-DM-022: iter with NULL out params");
+
+  dm_json_obj_iter_init(dm_json_obj_get(pstRoot, "empty_o"), &stIt);
+  TEST_CHECK(DM_FALSE == dm_json_obj_iter_next(&stIt, &pcKey, &uKeyLen, &pstVal),
+             "TC-DM-022: empty obj iter immediate false");
+  dm_json_obj_iter_init(pstArr, &stIt);
+  TEST_CHECK(DM_FALSE == dm_json_obj_iter_next(&stIt, &pcKey, &uKeyLen, &pstVal),
+             "TC-DM-022: non-obj iter immediate false");
+  TEST_CHECK(0u == dm_json_obj_size(pstArr), "TC-DM-022: arr passed to obj_size -> 0");
+
+  dm_json_doc_free(pstDoc);
+  return;
+}
+
+static void test_tc_dm_023_json_mut_construct_and_write_opts(void)
+{
+  static const char s_acSrc[] = "{\"nested\":{\"tag\":\"orig\",\"nums\":[7,8]}}";
+  dm_json_doc_t *pstSrcDoc = NULL;
+  const dm_json_val_t *pstSrcNested = NULL;
+  dm_json_mut_doc_t *pstMut = NULL;
+  dm_json_mut_val_t *pstRoot = NULL;
+  dm_json_mut_val_t *pstArr = NULL;
+  dm_json_mut_val_t *pstCopy = NULL;
+  dm_json_mut_val_t *pstStr = NULL;
+  char acDynKey[16];
+  char acDynStr[8];
+  char *pcCompact = NULL;
+  char *pcPretty = NULL;
+  char *pcUnknownFlag = NULL;
+  size_t uCompactLen = 0u;
+  size_t uPrettyLen = 0u;
+  dm_json_doc_t *pstVerify = NULL;
+  const dm_json_val_t *pstVRoot = NULL;
+  const dm_json_val_t *pstVArr = NULL;
+  const char *pcBin = NULL;
+  size_t uBinLen = 0u;
+  int64 i64Val = 0;
+  uint64 u64Val = 0u;
+  double dVal = 0.0;
+  bool_t bVal = DM_FALSE;
+  int iErr = DM_OK;
+
+  pstSrcDoc = dm_json_read(s_acSrc, sizeof(s_acSrc) - 1u, 0u, &iErr);
+  TEST_CHECK((NULL != pstSrcDoc) && (DM_OK == iErr), "TC-DM-023: read src doc");
+  pstSrcNested = dm_json_obj_get(dm_json_doc_root(pstSrcDoc), "nested");
+  TEST_CHECK(NULL != pstSrcNested, "TC-DM-023: src nested");
+
+  pstMut = dm_json_mut_new(DM_FALSE);
+  TEST_CHECK(NULL != pstMut, "TC-DM-023: mut_new");
+  pstRoot = dm_json_mut_obj(pstMut);
+  TEST_CHECK(NULL != pstRoot, "TC-DM-023: mut_obj");
+  dm_json_mut_set_root(pstMut, pstRoot);
+
+  /* 深拷贝后立即释放源文档，验证无悬空指针 */
+  pstCopy = dm_json_mut_copy(pstMut, pstSrcNested);
+  TEST_CHECK(NULL != pstCopy, "TC-DM-023: mut_copy");
+  dm_json_doc_free(pstSrcDoc);
+  pstSrcDoc = NULL;
+
+  /* 构造数组含全部标量类型 + strn 拷贝防悬空 + 嵌入式 \0 */
+  pstArr = dm_json_mut_arr(pstMut);
+  TEST_CHECK(NULL != pstArr, "TC-DM-023: mut_arr");
+  TEST_CHECK(DM_TRUE == dm_json_mut_arr_add(pstArr, dm_json_mut_null(pstMut)),
+             "TC-DM-023: arr_add null");
+  TEST_CHECK(DM_TRUE == dm_json_mut_arr_add(pstArr, dm_json_mut_bool(pstMut, DM_TRUE)),
+             "TC-DM-023: arr_add bool true");
+  TEST_CHECK(DM_TRUE == dm_json_mut_arr_add(pstArr, dm_json_mut_bool(pstMut, DM_FALSE)),
+             "TC-DM-023: arr_add bool false");
+  TEST_CHECK(DM_TRUE == dm_json_mut_arr_add(pstArr, dm_json_mut_int(pstMut, -1234567890123LL)),
+             "TC-DM-023: arr_add int");
+  TEST_CHECK(DM_TRUE ==
+                 dm_json_mut_arr_add(pstArr, dm_json_mut_u64(pstMut, 18446744073709551615ULL)),
+             "TC-DM-023: arr_add u64");
+  TEST_CHECK(DM_TRUE == dm_json_mut_arr_add(pstArr, dm_json_mut_double(pstMut, 2.5)),
+             "TC-DM-023: arr_add double");
+
+  acDynStr[0] = 'x';
+  acDynStr[1] = '\0';
+  acDynStr[2] = 'y';
+  pstStr = dm_json_mut_strn(pstMut, acDynStr, 3u);
+  memset(acDynStr, 'Z', sizeof(acDynStr));
+  TEST_CHECK((NULL != pstStr) && (DM_TRUE == dm_json_mut_arr_add(pstArr, pstStr)),
+             "TC-DM-023: arr_add strn with NUL");
+  TEST_CHECK(DM_TRUE == dm_json_mut_arr_add(pstArr, dm_json_mut_strn(pstMut, "", 0u)),
+             "TC-DM-023: arr_add empty strn");
+
+  /* obj_put 拷贝键名 + 同键覆盖 + obj_del 删除 */
+  memcpy(acDynKey, "dyn_key", 8u);
+  TEST_CHECK(DM_TRUE == dm_json_mut_obj_put(pstMut, pstRoot, acDynKey, dm_json_mut_int(pstMut, 1)),
+             "TC-DM-023: obj_put initial");
+  memset(acDynKey, 'X', sizeof(acDynKey));
+  TEST_CHECK(DM_TRUE == dm_json_mut_obj_put(pstMut, pstRoot, "dyn_key",
+                                            dm_json_mut_strn(pstMut, "updated", 7u)),
+             "TC-DM-023: obj_put override");
+  TEST_CHECK(DM_TRUE == dm_json_mut_obj_put(pstMut, pstRoot, "to_del", dm_json_mut_int(pstMut, 9)),
+             "TC-DM-023: obj_put to_del");
+  TEST_CHECK(DM_TRUE == dm_json_mut_obj_del(pstRoot, "to_del"), "TC-DM-023: obj_del existing");
+  TEST_CHECK(DM_FALSE == dm_json_mut_obj_del(pstRoot, "to_del"), "TC-DM-023: obj_del twice false");
+  TEST_CHECK(DM_FALSE == dm_json_mut_obj_del(pstRoot, "no_such"), "TC-DM-023: obj_del missing");
+
+  TEST_CHECK(DM_TRUE == dm_json_mut_obj_put(pstMut, pstRoot, "items", pstArr),
+             "TC-DM-023: obj_put items");
+  TEST_CHECK(DM_TRUE == dm_json_mut_obj_put(pstMut, pstRoot, "copied", pstCopy),
+             "TC-DM-023: obj_put copied");
+
+  /* 序列化：紧凑 vs 两空格缩进 vs 未知 flag 忽略 */
+  pcCompact = dm_json_write_opts(pstMut, DM_JSON_WRITE_COMPACT, &uCompactLen);
+  TEST_CHECK((NULL != pcCompact) && (uCompactLen > 0u) && (NULL == strchr(pcCompact, '\n')),
+             "TC-DM-023: write_opts compact single-line");
+
+  pcUnknownFlag = dm_json_write_opts(pstMut, (1u << 15), NULL);
+  TEST_CHECK((NULL != pcUnknownFlag) && (0 == strcmp(pcCompact, pcUnknownFlag)),
+             "TC-DM-023: unknown flag ignored");
+  dm_json_free(pcUnknownFlag);
+
+  pcPretty = dm_json_write_opts(pstMut, DM_JSON_WRITE_PRETTY_2SP, &uPrettyLen);
+  TEST_CHECK((NULL != pcPretty) && (uPrettyLen > uCompactLen), "TC-DM-023: write_opts pretty 2sp");
+  TEST_CHECK(NULL != strstr(pcPretty, "\n  \"dyn_key\": \"updated\""),
+             "TC-DM-023: pretty 2-space indent verified");
+  TEST_CHECK(NULL != strstr(pcPretty, "\n    \"tag\": \"orig\""),
+             "TC-DM-023: pretty nested 4-space indent verified");
+
+  /* 回环解析验证全部写入内容 */
+  pstVerify = dm_json_read(pcPretty, uPrettyLen, 0u, &iErr);
+  TEST_CHECK((NULL != pstVerify) && (DM_OK == iErr), "TC-DM-023: re-parse pretty output");
+  pstVRoot = dm_json_doc_root(pstVerify);
+  TEST_CHECK(3u == dm_json_obj_size(pstVRoot), "TC-DM-023: root has 3 keys after override+del");
+  TEST_CHECK(NULL == dm_json_obj_get(pstVRoot, "to_del"), "TC-DM-023: deleted key absent");
+  TEST_CHECK(0 == strcmp(dm_json_val_str(dm_json_obj_get(pstVRoot, "dyn_key"), NULL), "updated"),
+             "TC-DM-023: overridden key updated");
+  TEST_CHECK(0 == strcmp(dm_json_str(pstVRoot, "/copied/tag", ""), "orig"),
+             "TC-DM-023: deep copy tag intact");
+  TEST_CHECK(8LL == dm_json_int(pstVRoot, "/copied/nums/1", 0),
+             "TC-DM-023: deep copy nested array intact");
+
+  pstVArr = dm_json_obj_get(pstVRoot, "items");
+  TEST_CHECK(8u == dm_json_arr_size(pstVArr), "TC-DM-023: items arr size 8");
+  TEST_CHECK(DM_JSON_NULL == dm_json_val_type(dm_json_arr_get(pstVArr, 0u)),
+             "TC-DM-023: items[0] null");
+  TEST_CHECK((DM_TRUE == dm_json_val_bool(dm_json_arr_get(pstVArr, 1u), &bVal)) &&
+                 (DM_TRUE == bVal),
+             "TC-DM-023: items[1] true");
+  TEST_CHECK((DM_TRUE == dm_json_val_bool(dm_json_arr_get(pstVArr, 2u), &bVal)) &&
+                 (DM_FALSE == bVal),
+             "TC-DM-023: items[2] false");
+  TEST_CHECK((DM_TRUE == dm_json_val_int(dm_json_arr_get(pstVArr, 3u), &i64Val)) &&
+                 (-1234567890123LL == i64Val),
+             "TC-DM-023: items[3] int64");
+  TEST_CHECK((DM_TRUE == dm_json_val_u64(dm_json_arr_get(pstVArr, 4u), &u64Val)) &&
+                 (18446744073709551615ULL == u64Val),
+             "TC-DM-023: items[4] uint64");
+  TEST_CHECK((DM_TRUE == dm_json_val_double(dm_json_arr_get(pstVArr, 5u), &dVal)) &&
+                 (fabs(dVal - 2.5) < 1e-9),
+             "TC-DM-023: items[5] double");
+  pcBin = dm_json_val_str(dm_json_arr_get(pstVArr, 6u), &uBinLen);
+  TEST_CHECK((NULL != pcBin) && (3u == uBinLen) && (0 == memcmp(pcBin, "x\0y", 3u)),
+             "TC-DM-023: items[6] embedded NUL round-trip");
+  pcBin = dm_json_val_str(dm_json_arr_get(pstVArr, 7u), &uBinLen);
+  TEST_CHECK((NULL != pcBin) && (0u == uBinLen), "TC-DM-023: items[7] empty str round-trip");
+
+  dm_json_doc_free(pstVerify);
+  dm_json_free(pcCompact);
+  dm_json_free(pcPretty);
+  dm_json_mut_free(pstMut);
+  return;
+}
+
+static void test_tc_dm_024_json_null_robustness(void)
+{
+  dm_json_obj_iter_st stIt;
+  dm_json_mut_doc_t *pstMut = NULL;
+  dm_json_mut_val_t *pstObj = NULL;
+  dm_json_mut_val_t *pstArr = NULL;
+  dm_json_mut_val_t *pstInt = NULL;
+  const char *pcKey = "sentinel";
+  size_t uLen = 123u;
+  const dm_json_val_t *pstVal = NULL;
+  int64 i64Val = 0;
+  uint64 u64Val = 0u;
+  double dVal = 0.0;
+  bool_t bVal = DM_FALSE;
+
+  TEST_CHECK(DM_JSON_NONE == dm_json_val_type(NULL), "TC-DM-024: val_type(NULL)");
+  TEST_CHECK((NULL == dm_json_val_str(NULL, &uLen)) && (0u == uLen), "TC-DM-024: val_str(NULL)");
+  TEST_CHECK(DM_FALSE == dm_json_val_int(NULL, &i64Val), "TC-DM-024: val_int(NULL)");
+  TEST_CHECK(DM_FALSE == dm_json_val_u64(NULL, &u64Val), "TC-DM-024: val_u64(NULL)");
+  TEST_CHECK(DM_FALSE == dm_json_val_double(NULL, &dVal), "TC-DM-024: val_double(NULL)");
+  TEST_CHECK(DM_FALSE == dm_json_val_bool(NULL, &bVal), "TC-DM-024: val_bool(NULL)");
+  TEST_CHECK(NULL == dm_json_obj_get(NULL, "k"), "TC-DM-024: obj_get(NULL, k)");
+  TEST_CHECK(0u == dm_json_obj_size(NULL), "TC-DM-024: obj_size(NULL)");
+  dm_json_obj_iter_init(NULL, NULL);
+  dm_json_obj_iter_init(NULL, &stIt);
+  uLen = 45u;
+  TEST_CHECK(DM_FALSE == dm_json_obj_iter_next(&stIt, &pcKey, &uLen, &pstVal),
+             "TC-DM-024: obj_iter_next empty");
+  TEST_CHECK((NULL == pcKey) && (0u == uLen) && (NULL == pstVal),
+             "TC-DM-024: obj_iter_next clears out");
+  TEST_CHECK(DM_FALSE == dm_json_obj_iter_next(NULL, NULL, NULL, NULL),
+             "TC-DM-024: obj_iter_next(NULL)");
+  TEST_CHECK(0u == dm_json_arr_size(NULL), "TC-DM-024: arr_size(NULL)");
+  TEST_CHECK(NULL == dm_json_arr_get(NULL, 0u), "TC-DM-024: arr_get(NULL)");
+
+  TEST_CHECK(NULL == dm_json_mut_null(NULL), "TC-DM-024: mut_null(NULL)");
+  TEST_CHECK(NULL == dm_json_mut_bool(NULL, DM_TRUE), "TC-DM-024: mut_bool(NULL)");
+  TEST_CHECK(NULL == dm_json_mut_int(NULL, 1), "TC-DM-024: mut_int(NULL)");
+  TEST_CHECK(NULL == dm_json_mut_u64(NULL, 1u), "TC-DM-024: mut_u64(NULL)");
+  TEST_CHECK(NULL == dm_json_mut_double(NULL, 1.0), "TC-DM-024: mut_double(NULL)");
+  TEST_CHECK(NULL == dm_json_mut_strn(NULL, "a", 1u), "TC-DM-024: mut_strn(NULL doc)");
+  TEST_CHECK(NULL == dm_json_mut_copy(NULL, NULL), "TC-DM-024: mut_copy(NULL)");
+  TEST_CHECK(DM_FALSE == dm_json_mut_obj_put(NULL, NULL, "k", NULL), "TC-DM-024: mut_obj_put NULL");
+  TEST_CHECK(DM_FALSE == dm_json_mut_obj_del(NULL, "k"), "TC-DM-024: mut_obj_del(NULL)");
+  TEST_CHECK(DM_FALSE == dm_json_mut_arr_add(NULL, NULL), "TC-DM-024: mut_arr_add(NULL)");
+  uLen = 88u;
+  TEST_CHECK((NULL == dm_json_write_opts(NULL, DM_JSON_WRITE_PRETTY_2SP, &uLen)) && (0u == uLen),
+             "TC-DM-024: write_opts(NULL)");
+
+  /* 类型错配与敏感文档 mut_copy 零泄漏校验 */
+  pstMut = dm_json_mut_new(DM_TRUE);
+  TEST_CHECK(NULL != pstMut, "TC-DM-024: sens mut_new");
+  pstObj = dm_json_mut_obj(pstMut);
+  pstArr = dm_json_mut_arr(pstMut);
+  pstInt = dm_json_mut_int(pstMut, 7);
+  TEST_CHECK(NULL == dm_json_mut_strn(pstMut, NULL, 0u), "TC-DM-024: mut_strn(NULL str)");
+  TEST_CHECK(NULL == dm_json_mut_copy(pstMut, NULL), "TC-DM-024: mut_copy(NULL src)");
+  TEST_CHECK(DM_FALSE == dm_json_mut_obj_put(pstMut, pstObj, "k", NULL),
+             "TC-DM-024: obj_put NULL val");
+  TEST_CHECK(DM_FALSE == dm_json_mut_obj_put(pstMut, pstObj, NULL, pstInt),
+             "TC-DM-024: obj_put NULL key");
+  TEST_CHECK(DM_FALSE == dm_json_mut_obj_put(pstMut, pstArr, "k", pstInt),
+             "TC-DM-024: obj_put onto arr");
+  TEST_CHECK(DM_FALSE == dm_json_mut_obj_del(pstArr, "k"), "TC-DM-024: obj_del onto arr");
+  TEST_CHECK(DM_FALSE == dm_json_mut_obj_del(pstObj, NULL), "TC-DM-024: obj_del NULL key");
+  TEST_CHECK(DM_FALSE == dm_json_mut_arr_add(pstObj, pstInt), "TC-DM-024: arr_add onto obj");
+  TEST_CHECK(DM_FALSE == dm_json_mut_arr_add(pstArr, NULL), "TC-DM-024: arr_add NULL val");
+  {
+    static const char s_acSensSrc[] = "{\"tok\":\"sec_copy_123\"}";
+    dm_json_doc_t *pstSensSrc = NULL;
+    dm_json_mut_val_t *pstSensCopy = NULL;
+    dm_mem_tag_stat_st stStat;
+    int iErr = DM_OK;
+
+    pstSensSrc = dm_json_read_sensitive(s_acSensSrc, sizeof(s_acSensSrc) - 1u, 0u, &iErr);
+    TEST_CHECK((NULL != pstSensSrc) && (DM_OK == iErr), "TC-DM-024: sens read");
+    pstSensCopy = dm_json_mut_copy(pstMut, dm_json_doc_root(pstSensSrc));
+    TEST_CHECK(NULL != pstSensCopy, "TC-DM-024: sens mut_copy");
+    dm_json_mut_set_root(pstMut, pstSensCopy);
+    dm_json_doc_free(pstSensSrc);
+    dm_json_mut_free(pstMut);
+    pstMut = NULL;
+    dm_mem_tag_stat(DM_MEM_TAG_EXT_7, &stStat);
+    TEST_CHECK(0u == stStat.u64LiveBytes, "TC-DM-024: sens mut_copy live bytes == 0");
+  }
+  dm_json_mut_free(pstMut);
+  return;
+}
+
 int main(void)
 {
   size_t uBaseLeaked = 0u;
@@ -243,6 +633,9 @@ int main(void)
 
   test_tc_dm_020_json_limits_strict_int64();
   test_tc_dm_021_json_sensitive_zeroize();
+  test_tc_dm_022_json_dom_readonly();
+  test_tc_dm_023_json_mut_construct_and_write_opts();
+  test_tc_dm_024_json_null_robustness();
 
   pcTagJ = dm_mem_tag_get_name(DM_MEM_TAG_EXT_6);
   pcTagS = dm_mem_tag_get_name(DM_MEM_TAG_EXT_7);

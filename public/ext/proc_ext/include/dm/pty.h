@@ -38,7 +38,8 @@ typedef struct dm_pty_opt
 int dm_pty_open(dm_in const dm_pty_opt_st *pstOpt, dm_in dm_proc_out_cb pfOut,
                 dm_in dm_proc_exit_cb pfExit, dm_io void *pvUser, dm_out dm_pty_st **ppstOut);
 
-/* 向伪终端写入用户输入字节（支持控制字符如 0x03 Ctrl+C） */
+/* 向伪终端写入用户输入字节（支持控制字符如 0x03 Ctrl+C；单包超 16MiB 返 DM_RANGE，队列满返
+ * DM_BUSY） */
 int dm_pty_write(dm_io dm_pty_st *pstPty, dm_in const void *pvData, dm_in uint32 u32Len);
 
 /* 动态调整伪终端窗口大小（Win32 ResizePseudoConsole / POSIX ioctl TIOCSWINSZ） */

@@ -1077,6 +1077,280 @@ static void test__tc_v350_stream_headers_and_bound_port(void)
   return;
 }
 
+/* ---- DM-016: Host 透出、dm_http_reply_ex 自定义头与安全拦截、5 状态码短语、dm_ext_http_reset ----
+ */
+static char g_acV352HostSeen[128];
+static uint32 g_u32V352HdrCount = 0u;
+static int g_iV352NegAllPass = 0;
+
+static void test__v352_check_reply_ex_negatives(dm_in dm_conn_id_t u64ConnID)
+{
+  static const dm_http_hdr_kv_st s_astBadNameCr[] = {{"X-Bad\r\nInj", "1"}};
+  static const dm_http_hdr_kv_st s_astBadNameLf[] = {{"X-Bad\nName", "1"}};
+  static const dm_http_hdr_kv_st s_astBadNameCol[] = {{"X-Bad:Name", "1"}};
+  static const dm_http_hdr_kv_st s_astBadNameSp[] = {{"X-Bad Name", "1"}};
+  static const dm_http_hdr_kv_st s_astBadValCrlf[] = {{"X-Test", "ok\r\nSet-Cookie: evil=1"}};
+  static const dm_http_hdr_kv_st s_astBadValCtrl[] = {{"X-Test", "bad\x01val"}};
+  static const dm_http_hdr_kv_st s_astBadValDel[] = {{"X-Test", "bad\x7fval"}};
+  static const dm_http_hdr_kv_st s_astDupCl[] = {{"Content-Length", "99"}};
+  static const dm_http_hdr_kv_st s_astDupClLo[] = {{"content-length", "0"}};
+  static const dm_http_hdr_kv_st s_astDupTe[] = {{"Transfer-Encoding", "chunked"}};
+  static const dm_http_hdr_kv_st s_astDupConn[] = {{"CONNECTION", "keep-alive"}};
+  static const dm_http_hdr_kv_st s_astEmptyName[] = {{"", "v"}};
+  static const dm_http_hdr_kv_st s_astNullVal[] = {{"X-Null", NULL}};
+  dm_http_resp_st stResp;
+  char *pcHuge = NULL;
+  int iOk = 1;
+
+  memset(&stResp, 0, sizeof(stResp));
+  stResp.iStatus = 200;
+  stResp.pcContentType = "text/plain";
+  stResp.pvBody = "x";
+  stResp.u32BodyLen = 1u;
+
+  iOk = iOk && (DM_INVALID == dm_http_reply_ex(u64ConnID, NULL));
+
+  stResp.pastExtraHdrs = NULL;
+  stResp.u32ExtraHdrCount = 1u;
+  iOk = iOk && (DM_INVALID == dm_http_reply_ex(u64ConnID, &stResp));
+
+  stResp.u32ExtraHdrCount = 1u;
+  stResp.pastExtraHdrs = s_astBadNameCr;
+  iOk = iOk && (DM_INVALID == dm_http_reply_ex(u64ConnID, &stResp));
+  stResp.pastExtraHdrs = s_astBadNameLf;
+  iOk = iOk && (DM_INVALID == dm_http_reply_ex(u64ConnID, &stResp));
+  stResp.pastExtraHdrs = s_astBadNameCol;
+  iOk = iOk && (DM_INVALID == dm_http_reply_ex(u64ConnID, &stResp));
+  stResp.pastExtraHdrs = s_astBadNameSp;
+  iOk = iOk && (DM_INVALID == dm_http_reply_ex(u64ConnID, &stResp));
+  stResp.pastExtraHdrs = s_astEmptyName;
+  iOk = iOk && (DM_INVALID == dm_http_reply_ex(u64ConnID, &stResp));
+  stResp.pastExtraHdrs = s_astNullVal;
+  iOk = iOk && (DM_INVALID == dm_http_reply_ex(u64ConnID, &stResp));
+  stResp.pastExtraHdrs = s_astBadValCrlf;
+  iOk = iOk && (DM_INVALID == dm_http_reply_ex(u64ConnID, &stResp));
+  stResp.pastExtraHdrs = s_astBadValCtrl;
+  iOk = iOk && (DM_INVALID == dm_http_reply_ex(u64ConnID, &stResp));
+  stResp.pastExtraHdrs = s_astBadValDel;
+  iOk = iOk && (DM_INVALID == dm_http_reply_ex(u64ConnID, &stResp));
+  stResp.pastExtraHdrs = s_astDupCl;
+  iOk = iOk && (DM_INVALID == dm_http_reply_ex(u64ConnID, &stResp));
+  stResp.pastExtraHdrs = s_astDupClLo;
+  iOk = iOk && (DM_INVALID == dm_http_reply_ex(u64ConnID, &stResp));
+  stResp.pastExtraHdrs = s_astDupTe;
+  iOk = iOk && (DM_INVALID == dm_http_reply_ex(u64ConnID, &stResp));
+  stResp.pastExtraHdrs = s_astDupConn;
+  iOk = iOk && (DM_INVALID == dm_http_reply_ex(u64ConnID, &stResp));
+
+  stResp.pastExtraHdrs = NULL;
+  stResp.u32ExtraHdrCount = 0u;
+  stResp.pcContentType = "text/plain\r\nX-Injected: 1";
+  iOk = iOk && (DM_INVALID == dm_http_reply_ex(u64ConnID, &stResp));
+  stResp.pcContentType = "text/plain";
+
+  pcHuge = (char *)dm_malloc(DM_HTTP_MAX_HEADER_BYTES + 64u);
+  if (NULL != pcHuge)
+  {
+    dm_http_hdr_kv_st stHugeHdr;
+    memset(pcHuge, 'Z', DM_HTTP_MAX_HEADER_BYTES + 32u);
+    pcHuge[DM_HTTP_MAX_HEADER_BYTES + 32u] = '\0';
+    stHugeHdr.pcName = "X-Huge";
+    stHugeHdr.pcValue = pcHuge;
+    stResp.pastExtraHdrs = &stHugeHdr;
+    stResp.u32ExtraHdrCount = 1u;
+    iOk = iOk && (DM_OVERFLOW == dm_http_reply_ex(u64ConnID, &stResp));
+    dm_free(pcHuge);
+  }
+  else
+  {
+    iOk = 0;
+  }
+
+  g_iV352NegAllPass = iOk;
+  return;
+}
+
+static void test__v352_http_cb(dm_in const dm_http_req_st *pstReq, dm_io void *pvUser)
+{
+  const char *pcHost = dm_http_req_header_get(pstReq, "Host");
+  const char *pcHostLo = dm_http_req_header_get(pstReq, "host");
+  dm_http_resp_st stResp;
+
+  (void)pvUser;
+  memset(&stResp, 0, sizeof(stResp));
+  g_u32V352HdrCount = pstReq->u32HeaderCount;
+  if ((NULL != pcHost) && (pcHost == pcHostLo))
+  {
+    (void)snprintf(g_acV352HostSeen, sizeof(g_acV352HostSeen), "%s", pcHost);
+  }
+  else
+  {
+    g_acV352HostSeen[0] = '\0';
+  }
+
+  if (0 == strcmp(pstReq->pcPath, "/v352/ex"))
+  {
+    static const dm_http_hdr_kv_st s_astExtra[] = {
+        {"Access-Control-Allow-Origin", "*"},
+        {"Cache-Control", "no-store, max-age=0"},
+        {"X-Content-Type-Options", "nosniff"},
+        {"Content-Security-Policy",
+         "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+         "img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; "
+         "frame-ancestors 'none'; base-uri 'self'; form-action 'self'; "
+         "object-src 'none'; upgrade-insecure-requests; "
+         "worker-src 'self' blob:; media-src 'self' blob:; manifest-src 'self'; "
+         "child-src 'self' blob:; frame-src 'none'; sandbox allow-scripts allow-same-origin"},
+    };
+    test__v352_check_reply_ex_negatives(pstReq->u64ConnID);
+    stResp.iStatus = 200;
+    stResp.pcContentType = "application/json";
+    stResp.pastExtraHdrs = s_astExtra;
+    stResp.u32ExtraHdrCount = (uint32)ARRAY_SIZE(s_astExtra);
+    stResp.pvBody = "{\"ok\":true}";
+    stResp.u32BodyLen = 11u;
+    (void)dm_http_reply_ex(pstReq->u64ConnID, &stResp);
+    return;
+  }
+
+  if (0 == strncmp(pstReq->pcPath, "/v352/status/", 13u))
+  {
+    int iCode = (int)strtol(pstReq->pcPath + 13u, NULL, 10);
+    stResp.iStatus = iCode;
+    stResp.pcContentType = "text/plain";
+    stResp.pvBody = "st";
+    stResp.u32BodyLen = 2u;
+    (void)dm_http_reply_ex(pstReq->u64ConnID, &stResp);
+    return;
+  }
+
+  (void)dm_http_reply(pstReq->u64ConnID, 200, "text/plain", g_acV352HostSeen,
+                      (uint32)strlen(g_acV352HostSeen));
+  return;
+}
+
+static void test__tc_dm_016_v352_http_ex(void)
+{
+  static const struct
+  {
+    int iCode;
+    const char *pcLine;
+  } s_astStatuses[] = {
+      {409, "HTTP/1.1 409 Conflict\r\n"},        {422, "HTTP/1.1 422 Unprocessable Entity\r\n"},
+      {502, "HTTP/1.1 502 Bad Gateway\r\n"},     {503, "HTTP/1.1 503 Service Unavailable\r\n"},
+      {504, "HTTP/1.1 504 Gateway Timeout\r\n"},
+  };
+  test__cli_buf_st stCli;
+  uint16 u16Port = 0u;
+  size_t uI = 0u;
+
+  TEST_CASE("DM-016: Host header, dm_http_reply_ex + security guards, 5 statuses, reset");
+  TEST_CHECK(DM_OK == dm_link_init());
+  TEST_CHECK(DM_OK == dm_ext_http_register());
+
+  /* 1) 空闲态 dm_ext_http_reset 清空路由表并允许同前缀重新注册 */
+  TEST_CHECK(DM_OK == dm_http_route("/v352", test__v352_http_cb, NULL));
+  TEST_CHECK(DM_EXISTS == dm_http_route("/v352", test__v352_http_cb, NULL));
+  TEST_CHECK(DM_OK == dm_ext_http_reset());
+  TEST_CHECK(0u == dm_http_last_bound_port());
+  TEST_CHECK(DM_OK == dm_http_route("/v352", test__v352_http_cb, NULL));
+
+  /* 2) 动态端口 0 监听；活跃监听期间 dm_ext_http_reset 必须返回 DM_BUSY */
+  TEST_CHECK(DM_OK == dm_link_listen(DM_LINK_PROTO_HTTP, "127.0.0.1", 0u));
+  u16Port = dm_http_last_bound_port();
+  TEST_CHECK(u16Port > 0u);
+  TEST_CHECK(DM_BUSY == dm_ext_http_reset());
+  TEST_CHECK(u16Port == dm_http_last_bound_port());
+
+  /* 3) Host 头透出 + >512B 多自定义响应头 + 安全负测拦截 */
+  g_acV352HostSeen[0] = '\0';
+  g_u32V352HdrCount = 0u;
+  g_iV352NegAllPass = 0;
+  {
+    char acReq[256];
+    int iN = snprintf(acReq, sizeof(acReq),
+                      "GET /v352/ex HTTP/1.1\r\n"
+                      "Host: 127.0.0.1:%u\r\n"
+                      "X-Extra-A: alpha\r\n"
+                      "Connection: close\r\n\r\n",
+                      (unsigned)u16Port);
+    char acExpectHost[64];
+    (void)snprintf(acExpectHost, sizeof(acExpectHost), "127.0.0.1:%u", (unsigned)u16Port);
+    test__cli_run_once(u16Port, (const uint8 *)acReq, (uint32)iN, 1, 0u, &stCli);
+    TEST_CHECK(0 == strcmp(g_acV352HostSeen, acExpectHost));
+    TEST_CHECK(2u == g_u32V352HdrCount);
+    TEST_CHECK(1 == g_iV352NegAllPass);
+    TEST_CHECK((NULL != stCli.pu8Rx) && (NULL != strstr((const char *)stCli.pu8Rx, "200 OK")));
+    TEST_CHECK((NULL != stCli.pu8Rx) &&
+               (NULL != strstr((const char *)stCli.pu8Rx, "Access-Control-Allow-Origin: *\r\n")));
+    TEST_CHECK((NULL != stCli.pu8Rx) && (NULL != strstr((const char *)stCli.pu8Rx,
+                                                        "Cache-Control: no-store, max-age=0\r\n")));
+    TEST_CHECK((NULL != stCli.pu8Rx) &&
+               (NULL != strstr((const char *)stCli.pu8Rx, "X-Content-Type-Options: nosniff\r\n")));
+    TEST_CHECK(
+        (NULL != stCli.pu8Rx) &&
+        (NULL != strstr((const char *)stCli.pu8Rx, "sandbox allow-scripts allow-same-origin\r\n")));
+    TEST_CHECK((NULL != stCli.pu8Rx) &&
+               (NULL != strstr((const char *)stCli.pu8Rx, "\r\n\r\n{\"ok\":true}")));
+    test__cli_free(&stCli);
+  }
+
+  /* 4) 16 个 X- 头 + Host 不超 DM_HTTP_CUSTOM_HDR_MAX 且 Host 仍可命中 */
+  g_acV352HostSeen[0] = '\0';
+  g_u32V352HdrCount = 0u;
+  {
+    char acMany[1024];
+    size_t uOff = 0u;
+    int iN =
+        snprintf(acMany, sizeof(acMany), "GET /v352/host HTTP/1.1\r\nHost: localhost:9090\r\n");
+    uOff = (iN > 0) ? (size_t)iN : 0u;
+    for (uI = 0u; uI < DM_HTTP_CUSTOM_HDR_MAX; uI++)
+    {
+      int iAdd = snprintf(acMany + uOff, sizeof(acMany) - uOff, "X-H-%u: v%u\r\n", (unsigned)uI,
+                          (unsigned)uI);
+      if ((iAdd > 0) && ((size_t)iAdd < (sizeof(acMany) - uOff)))
+      {
+        uOff += (size_t)iAdd;
+      }
+    }
+    iN = snprintf(acMany + uOff, sizeof(acMany) - uOff, "Connection: close\r\n\r\n");
+    if ((iN > 0) && ((size_t)iN < (sizeof(acMany) - uOff)))
+    {
+      uOff += (size_t)iN;
+    }
+    test__cli_run_once(u16Port, (const uint8 *)acMany, (uint32)uOff, 1, 0u, &stCli);
+    TEST_CHECK(0 == strcmp(g_acV352HostSeen, "localhost:9090"));
+    TEST_CHECK(DM_HTTP_CUSTOM_HDR_MAX == g_u32V352HdrCount);
+    TEST_CHECK((NULL != stCli.pu8Rx) &&
+               (NULL != strstr((const char *)stCli.pu8Rx, "\r\n\r\nlocalhost:9090")));
+    test__cli_free(&stCli);
+  }
+
+  /* 5) 409 / 422 / 502 / 503 / 504 标准状态码短语验证 */
+  for (uI = 0u; uI < ARRAY_SIZE(s_astStatuses); uI++)
+  {
+    char acReq[160];
+    int iN = snprintf(acReq, sizeof(acReq),
+                      "GET /v352/status/%d HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                      "Connection: close\r\n\r\n",
+                      s_astStatuses[uI].iCode);
+    test__cli_run_once(u16Port, (const uint8 *)acReq, (uint32)iN, 1, 0u, &stCli);
+    TEST_CHECK((NULL != stCli.pu8Rx) &&
+               (NULL != strstr((const char *)stCli.pu8Rx, s_astStatuses[uI].pcLine)));
+    test__cli_free(&stCli);
+  }
+
+  /* 6) 关闭监听后 dm_ext_http_reset 返 DM_OK，端口归零且路由可重新注册 */
+  dm_link_fini();
+  (void)dm_run(dm_default_loop(), DM_RUN_DEFAULT);
+  TEST_CHECK(DM_OK == dm_ext_http_reset());
+  TEST_CHECK(0u == dm_http_last_bound_port());
+  TEST_CHECK(DM_OK == dm_http_route("/v352", test__v352_http_cb, NULL));
+  TEST_CHECK(DM_OK == dm_ext_http_reset());
+  TEST_CHECK(0u == test__mod_live_bytes());
+  return;
+}
+
 int main(void)
 {
 #if !defined(_WIN32)
@@ -1089,6 +1363,7 @@ int main(void)
   test__tc_dm_010_sse_backpressure();
   test__tc_redteam_regressions();
   test__tc_v350_stream_headers_and_bound_port();
+  test__tc_dm_016_v352_http_ex();
 
   TEST_CHECK(0 == dm_loop_close(dm_default_loop()));
   dm_mem_dump();

@@ -389,6 +389,248 @@ bool_t dm_json_bool(dm_in const dm_json_val_t *pstRoot, dm_in const char *pcPtr,
   return yyjson_get_bool(pstVal) ? DM_TRUE : DM_FALSE;
 }
 
+/* ==================== 只读 DOM 节点查询与遍历 ==================== */
+
+dm_json_type_et dm_json_val_type(dm_in const dm_json_val_t *pstVal)
+{
+  const yyjson_val *pstRaw = (const yyjson_val *)pstVal;
+
+  if (NULL == pstRaw)
+  {
+    return DM_JSON_NONE;
+  }
+  switch (yyjson_get_type(pstRaw))
+  {
+  case YYJSON_TYPE_NULL:
+    return DM_JSON_NULL;
+  case YYJSON_TYPE_BOOL:
+    return DM_JSON_BOOL;
+  case YYJSON_TYPE_NUM:
+    switch (yyjson_get_subtype(pstRaw))
+    {
+    case YYJSON_SUBTYPE_SINT:
+      return DM_JSON_INT;
+    case YYJSON_SUBTYPE_UINT:
+      return DM_JSON_UINT;
+    case YYJSON_SUBTYPE_REAL:
+      return DM_JSON_REAL;
+    default:
+      return DM_JSON_NONE;
+    }
+  case YYJSON_TYPE_STR:
+    return DM_JSON_STR;
+  case YYJSON_TYPE_ARR:
+    return DM_JSON_ARR;
+  case YYJSON_TYPE_OBJ:
+    return DM_JSON_OBJ;
+  default:
+    return DM_JSON_NONE;
+  }
+}
+
+const char *dm_json_val_str(dm_in const dm_json_val_t *pstVal, dm_out size_t *puLen)
+{
+  const yyjson_val *pstRaw = (const yyjson_val *)pstVal;
+
+  if (NULL != puLen)
+  {
+    *puLen = 0u;
+  }
+  if ((NULL == pstRaw) || (!yyjson_is_str(pstRaw)))
+  {
+    return NULL;
+  }
+  if (NULL != puLen)
+  {
+    *puLen = yyjson_get_len(pstRaw);
+  }
+  return yyjson_get_str(pstRaw);
+}
+
+bool_t dm_json_val_int(dm_in const dm_json_val_t *pstVal, dm_out int64 *pi64Out)
+{
+  const yyjson_val *pstRaw = (const yyjson_val *)pstVal;
+
+  if ((NULL == pstRaw) || (NULL == pi64Out))
+  {
+    return DM_FALSE;
+  }
+  if (yyjson_is_sint(pstRaw))
+  {
+    *pi64Out = (int64)yyjson_get_sint(pstRaw);
+    return DM_TRUE;
+  }
+  if (yyjson_is_uint(pstRaw))
+  {
+    uint64 u64Val = (uint64)yyjson_get_uint(pstRaw);
+    if (u64Val <= (uint64)INT64_MAX)
+    {
+      *pi64Out = (int64)u64Val;
+      return DM_TRUE;
+    }
+  }
+  return DM_FALSE;
+}
+
+bool_t dm_json_val_u64(dm_in const dm_json_val_t *pstVal, dm_out uint64 *pu64Out)
+{
+  const yyjson_val *pstRaw = (const yyjson_val *)pstVal;
+
+  if ((NULL == pstRaw) || (NULL == pu64Out))
+  {
+    return DM_FALSE;
+  }
+  if (yyjson_is_uint(pstRaw))
+  {
+    *pu64Out = (uint64)yyjson_get_uint(pstRaw);
+    return DM_TRUE;
+  }
+  if (yyjson_is_sint(pstRaw))
+  {
+    int64 i64Val = (int64)yyjson_get_sint(pstRaw);
+    if (i64Val >= 0)
+    {
+      *pu64Out = (uint64)i64Val;
+      return DM_TRUE;
+    }
+  }
+  return DM_FALSE;
+}
+
+bool_t dm_json_val_double(dm_in const dm_json_val_t *pstVal, dm_out double *pdOut)
+{
+  const yyjson_val *pstRaw = (const yyjson_val *)pstVal;
+
+  if ((NULL == pstRaw) || (NULL == pdOut) || (!yyjson_is_num(pstRaw)))
+  {
+    return DM_FALSE;
+  }
+  *pdOut = yyjson_get_num(pstRaw);
+  return DM_TRUE;
+}
+
+bool_t dm_json_val_bool(dm_in const dm_json_val_t *pstVal, dm_out bool_t *pbOut)
+{
+  const yyjson_val *pstRaw = (const yyjson_val *)pstVal;
+
+  if ((NULL == pstRaw) || (NULL == pbOut) || (!yyjson_is_bool(pstRaw)))
+  {
+    return DM_FALSE;
+  }
+  *pbOut = yyjson_get_bool(pstRaw) ? DM_TRUE : DM_FALSE;
+  return DM_TRUE;
+}
+
+const dm_json_val_t *dm_json_obj_get(dm_in const dm_json_val_t *pstObj, dm_in const char *pcKey)
+{
+  if ((NULL == pstObj) || (NULL == pcKey))
+  {
+    return NULL;
+  }
+  return (const dm_json_val_t *)yyjson_obj_get((const yyjson_val *)pstObj, pcKey);
+}
+
+size_t dm_json_obj_size(dm_in const dm_json_val_t *pstObj)
+{
+  if (NULL == pstObj)
+  {
+    return 0u;
+  }
+  return yyjson_obj_size((const yyjson_val *)pstObj);
+}
+
+void dm_json_obj_iter_init(dm_in const dm_json_val_t *pstObj, dm_out dm_json_obj_iter_st *pstIt)
+{
+  yyjson_obj_iter stRaw;
+
+  if (NULL == pstIt)
+  {
+    return;
+  }
+  pstIt->uIdx = 0u;
+  pstIt->uMax = 0u;
+  pstIt->pvCur = NULL;
+  if (NULL == pstObj)
+  {
+    return;
+  }
+  memset(&stRaw, 0, sizeof(stRaw));
+  if (yyjson_obj_iter_init((const yyjson_val *)pstObj, &stRaw))
+  {
+    pstIt->uIdx = stRaw.idx;
+    pstIt->uMax = stRaw.max;
+    pstIt->pvCur = (const void *)stRaw.cur;
+  }
+  return;
+}
+
+bool_t dm_json_obj_iter_next(dm_io dm_json_obj_iter_st *pstIt, dm_out const char **ppcKey,
+                             dm_out size_t *puKeyLen, dm_out const dm_json_val_t **ppstVal)
+{
+  yyjson_obj_iter stRaw;
+  yyjson_val *pstKey = NULL;
+
+  if (NULL != ppcKey)
+  {
+    *ppcKey = NULL;
+  }
+  if (NULL != puKeyLen)
+  {
+    *puKeyLen = 0u;
+  }
+  if (NULL != ppstVal)
+  {
+    *ppstVal = NULL;
+  }
+  if ((NULL == pstIt) || (NULL == pstIt->pvCur) || (pstIt->uIdx >= pstIt->uMax))
+  {
+    return DM_FALSE;
+  }
+  stRaw.idx = pstIt->uIdx;
+  stRaw.max = pstIt->uMax;
+  stRaw.cur = (yyjson_val *)pstIt->pvCur;
+  stRaw.obj = NULL;
+  pstKey = yyjson_obj_iter_next(&stRaw);
+  pstIt->uIdx = stRaw.idx;
+  pstIt->uMax = stRaw.max;
+  pstIt->pvCur = (const void *)stRaw.cur;
+  if (NULL == pstKey)
+  {
+    return DM_FALSE;
+  }
+  if (NULL != ppcKey)
+  {
+    *ppcKey = yyjson_get_str(pstKey);
+  }
+  if (NULL != puKeyLen)
+  {
+    *puKeyLen = yyjson_get_len(pstKey);
+  }
+  if (NULL != ppstVal)
+  {
+    *ppstVal = (const dm_json_val_t *)yyjson_obj_iter_get_val(pstKey);
+  }
+  return DM_TRUE;
+}
+
+size_t dm_json_arr_size(dm_in const dm_json_val_t *pstArr)
+{
+  if (NULL == pstArr)
+  {
+    return 0u;
+  }
+  return yyjson_arr_size((const yyjson_val *)pstArr);
+}
+
+const dm_json_val_t *dm_json_arr_get(dm_in const dm_json_val_t *pstArr, dm_in size_t uIdx)
+{
+  if (NULL == pstArr)
+  {
+    return NULL;
+  }
+  return (const dm_json_val_t *)yyjson_arr_get((const yyjson_val *)pstArr, uIdx);
+}
+
 /* ==================== 可变文档构造与序列化 ==================== */
 
 dm_json_mut_doc_t *dm_json_mut_new(dm_in bool_t bSensitive)
@@ -430,6 +672,71 @@ dm_json_mut_val_t *dm_json_mut_arr(dm_io dm_json_mut_doc_t *pstDoc)
     return NULL;
   }
   return (dm_json_mut_val_t *)yyjson_mut_arr(pstDoc->pstRaw);
+}
+
+dm_json_mut_val_t *dm_json_mut_null(dm_io dm_json_mut_doc_t *pstDoc)
+{
+  if ((NULL == pstDoc) || (NULL == pstDoc->pstRaw))
+  {
+    return NULL;
+  }
+  return (dm_json_mut_val_t *)yyjson_mut_null(pstDoc->pstRaw);
+}
+
+dm_json_mut_val_t *dm_json_mut_bool(dm_io dm_json_mut_doc_t *pstDoc, dm_in bool_t bVal)
+{
+  if ((NULL == pstDoc) || (NULL == pstDoc->pstRaw))
+  {
+    return NULL;
+  }
+  return (dm_json_mut_val_t *)yyjson_mut_bool(pstDoc->pstRaw, (DM_FALSE != bVal));
+}
+
+dm_json_mut_val_t *dm_json_mut_int(dm_io dm_json_mut_doc_t *pstDoc, dm_in int64 i64Val)
+{
+  if ((NULL == pstDoc) || (NULL == pstDoc->pstRaw))
+  {
+    return NULL;
+  }
+  return (dm_json_mut_val_t *)yyjson_mut_sint(pstDoc->pstRaw, (int64_t)i64Val);
+}
+
+dm_json_mut_val_t *dm_json_mut_u64(dm_io dm_json_mut_doc_t *pstDoc, dm_in uint64 u64Val)
+{
+  if ((NULL == pstDoc) || (NULL == pstDoc->pstRaw))
+  {
+    return NULL;
+  }
+  return (dm_json_mut_val_t *)yyjson_mut_uint(pstDoc->pstRaw, (uint64_t)u64Val);
+}
+
+dm_json_mut_val_t *dm_json_mut_double(dm_io dm_json_mut_doc_t *pstDoc, dm_in double dVal)
+{
+  if ((NULL == pstDoc) || (NULL == pstDoc->pstRaw))
+  {
+    return NULL;
+  }
+  return (dm_json_mut_val_t *)yyjson_mut_real(pstDoc->pstRaw, dVal);
+}
+
+dm_json_mut_val_t *dm_json_mut_strn(dm_io dm_json_mut_doc_t *pstDoc, dm_in const char *pcVal,
+                                    dm_in size_t uLen)
+{
+  if ((NULL == pstDoc) || (NULL == pstDoc->pstRaw) || (NULL == pcVal))
+  {
+    return NULL;
+  }
+  return (dm_json_mut_val_t *)yyjson_mut_strncpy(pstDoc->pstRaw, pcVal, uLen);
+}
+
+dm_json_mut_val_t *dm_json_mut_copy(dm_io dm_json_mut_doc_t *pstDoc,
+                                    dm_in const dm_json_val_t *pstSrc)
+{
+  if ((NULL == pstDoc) || (NULL == pstDoc->pstRaw) || (NULL == pstSrc))
+  {
+    return NULL;
+  }
+  return (dm_json_mut_val_t *)yyjson_val_mut_copy(pstDoc->pstRaw, (const yyjson_val *)pstSrc);
 }
 
 void dm_json_mut_set_root(dm_io dm_json_mut_doc_t *pstDoc, dm_io dm_json_mut_val_t *pstRoot)
@@ -519,6 +826,48 @@ bool_t dm_json_mut_obj_add_bool(dm_io dm_json_mut_doc_t *pstDoc, dm_io dm_json_m
   return yyjson_mut_obj_add((yyjson_mut_val *)pstObj, pstK, pstV) ? DM_TRUE : DM_FALSE;
 }
 
+bool_t dm_json_mut_obj_put(dm_io dm_json_mut_doc_t *pstDoc, dm_io dm_json_mut_val_t *pstObj,
+                           dm_in const char *pcKey, dm_io dm_json_mut_val_t *pstVal)
+{
+  yyjson_mut_val *pstRawObj = (yyjson_mut_val *)pstObj;
+  yyjson_mut_val *pstK = NULL;
+
+  if ((NULL == pstDoc) || (NULL == pstDoc->pstRaw) || (NULL == pstRawObj) || (NULL == pcKey) ||
+      (NULL == pstVal))
+  {
+    return DM_FALSE;
+  }
+  if (!yyjson_mut_is_obj(pstRawObj))
+  {
+    return DM_FALSE;
+  }
+  pstK = yyjson_mut_strcpy(pstDoc->pstRaw, pcKey);
+  if (NULL == pstK)
+  {
+    return DM_FALSE;
+  }
+  return yyjson_mut_obj_put(pstRawObj, pstK, (yyjson_mut_val *)pstVal) ? DM_TRUE : DM_FALSE;
+}
+
+bool_t dm_json_mut_obj_del(dm_io dm_json_mut_val_t *pstObj, dm_in const char *pcKey)
+{
+  if ((NULL == pstObj) || (NULL == pcKey))
+  {
+    return DM_FALSE;
+  }
+  return (NULL != yyjson_mut_obj_remove_key((yyjson_mut_val *)pstObj, pcKey)) ? DM_TRUE : DM_FALSE;
+}
+
+bool_t dm_json_mut_arr_add(dm_io dm_json_mut_val_t *pstArr, dm_io dm_json_mut_val_t *pstVal)
+{
+  if ((NULL == pstArr) || (NULL == pstVal))
+  {
+    return DM_FALSE;
+  }
+  return yyjson_mut_arr_append((yyjson_mut_val *)pstArr, (yyjson_mut_val *)pstVal) ? DM_TRUE
+                                                                                   : DM_FALSE;
+}
+
 void dm_json_mut_free(dm_io dm_json_mut_doc_t *pstDoc)
 {
   if (NULL == pstDoc)
@@ -538,9 +887,11 @@ void dm_json_mut_free(dm_io dm_json_mut_doc_t *pstDoc)
   return;
 }
 
-char *dm_json_write(dm_in const dm_json_mut_doc_t *pstDoc, dm_out size_t *puLen)
+char *dm_json_write_opts(dm_in const dm_json_mut_doc_t *pstDoc, dm_in uint32 u32Flags,
+                         dm_out size_t *puLen)
 {
   yyjson_alc stAlc = dm__json_get_alc(DM_FALSE);
+  yyjson_write_flag uRawFlags = YYJSON_WRITE_NOFLAG;
 
   if (NULL != puLen)
   {
@@ -550,7 +901,16 @@ char *dm_json_write(dm_in const dm_json_mut_doc_t *pstDoc, dm_out size_t *puLen)
   {
     return NULL;
   }
-  return yyjson_mut_write_opts(pstDoc->pstRaw, YYJSON_WRITE_NOFLAG, &stAlc, puLen, NULL);
+  if (0u != (u32Flags & DM_JSON_WRITE_PRETTY_2SP))
+  {
+    uRawFlags |= YYJSON_WRITE_PRETTY_TWO_SPACES;
+  }
+  return yyjson_mut_write_opts(pstDoc->pstRaw, uRawFlags, &stAlc, puLen, NULL);
+}
+
+char *dm_json_write(dm_in const dm_json_mut_doc_t *pstDoc, dm_out size_t *puLen)
+{
+  return dm_json_write_opts(pstDoc, DM_JSON_WRITE_COMPACT, puLen);
 }
 
 void dm_json_free(dm_io char *pcStr)

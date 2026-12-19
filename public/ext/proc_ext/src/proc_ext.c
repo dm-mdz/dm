@@ -20,7 +20,7 @@
 /* ============================ 常量与状态定义 ============================ */
 
 #define DM__PROC_WATCH_INTERVAL_MS 10u
-#define DM__PROC_TX_MAX_BYTES (256u * 1024u)
+#define DM__PROC_TX_MAX_BYTES (16u * 1024u * 1024u)
 #define DM__PROC_NS_PER_MS 1000000ull
 #define DM__PROC_READ_MAX_LOOPS 16u
 
@@ -218,7 +218,11 @@ static int dm__tx_append(dm_io dm__tx_queue_st *pstTx, dm_in const uint8 *pu8Dat
   {
     return DM_OK;
   }
-  if ((u32Len > DM__PROC_TX_MAX_BYTES) || (u32Pend > (DM__PROC_TX_MAX_BYTES - u32Len)))
+  if (u32Len > DM__PROC_TX_MAX_BYTES)
+  {
+    return DM_RANGE;
+  }
+  if (u32Pend > (DM__PROC_TX_MAX_BYTES - u32Len))
   {
     return DM_BUSY;
   }
@@ -452,6 +456,7 @@ static int dm__stream_write(dm_io dm__stream_st *pstStream, dm_in const void *pv
                             dm_in uint32 u32Len, dm_in bool_t bAllowWrite)
 {
   const uint8 *pu8Bytes = (const uint8 *)pvData;
+  uint32 u32Pend = 0u;
   uint32 u32Written = 0u;
   int iRc = DM_OK;
 
@@ -463,11 +468,20 @@ static int dm__stream_write(dm_io dm__stream_st *pstStream, dm_in const void *pv
   {
     return DM_OK;
   }
+  if (u32Len > DM__PROC_TX_MAX_BYTES)
+  {
+    return DM_RANGE;
+  }
   if ((DM_FALSE == bAllowWrite) || (DM_TRUE == pstStream->bExited) || (NULL == pstStream->pvPlat))
   {
     return DM_IO;
   }
-  if (0u == dm__tx_pending(&pstStream->stTx))
+  u32Pend = dm__tx_pending(&pstStream->stTx);
+  if (u32Pend > (DM__PROC_TX_MAX_BYTES - u32Len))
+  {
+    return DM_BUSY;
+  }
+  if (0u == u32Pend)
   {
     iRc = pstStream->pstOps->pfWrite(pstStream->pvPlat, pu8Bytes, u32Len, &u32Written);
     if (DM_OK != iRc)
@@ -611,10 +625,12 @@ bool_t dm_proc_cancel_is_set(dm_in const dm_proc_cancel_st *pstCancel)
   return dm__plat_cancel_is_set(pstCancel);
 }
 
-int dm_proc_run_isolated(dm_in const dm_proc_opt_st *pstOpt, dm_out char *pcOut, dm_in size_t uCap,
-                         dm_out size_t *puOutLen, dm_out dm_proc_res_st *pstRes)
+static int dm__proc_run_isolated_impl(dm_in const dm_proc_run_ex_st *pstEx,
+                                      dm_io dm_proc_io_st *pstIo, dm_in bool_t bReserveNul,
+                                      dm_out dm_proc_res_st *pstRes)
 {
-  dm_proc_opt_st stEff;
+  dm_proc_opt_st stEffOpt;
+  dm_proc_run_ex_st stEffEx;
 
   dm__proc_tags_register();
   if (DM_TRUE == dm_in_loop())
@@ -622,40 +638,83 @@ int dm_proc_run_isolated(dm_in const dm_proc_opt_st *pstOpt, dm_out char *pcOut,
     DM_LOG_ERROR("proc_ext: dm_proc_run_isolated forbidden on main loop thread");
     return DM_PERM;
   }
-  if ((NULL == pstOpt) || (NULL == pstOpt->pcExe) || ('\0' == pstOpt->pcExe[0]) || (NULL == pstRes))
+  if ((NULL == pstEx) || (NULL == pstEx->pstOpt) || (NULL == pstEx->pstOpt->pcExe) ||
+      ('\0' == pstEx->pstOpt->pcExe[0]) || (NULL == pstRes))
   {
     return DM_INVALID;
   }
-  if ((uCap > 0u) && (NULL == pcOut))
+  if ((pstEx->uStdinLen > 0u) && (NULL == pstEx->pvStdin))
   {
     return DM_INVALID;
+  }
+  if (NULL != pstIo)
+  {
+    if (((pstIo->uOutCap > 0u) && (NULL == pstIo->pcOut)) ||
+        ((pstIo->uErrCap > 0u) && (NULL == pstIo->pcErr)))
+    {
+      return DM_INVALID;
+    }
   }
 
   memset(pstRes, 0, sizeof(*pstRes));
-  if (NULL != puOutLen)
+  if (NULL != pstIo)
   {
-    *puOutLen = 0u;
+    if (NULL != pstIo->puOutLen)
+    {
+      *pstIo->puOutLen = 0u;
+    }
+    if (NULL != pstIo->puErrLen)
+    {
+      *pstIo->puErrLen = 0u;
+    }
+    if ((NULL != pstIo->pcOut) && (pstIo->uOutCap > 0u))
+    {
+      pstIo->pcOut[0] = '\0';
+    }
+    if ((NULL != pstIo->pcErr) && (pstIo->uErrCap > 0u))
+    {
+      pstIo->pcErr[0] = '\0';
+    }
   }
-  if (DM_TRUE == dm_proc_cancel_is_set(pstOpt->pstCancel))
+  if (DM_TRUE == dm_proc_cancel_is_set(pstEx->pstOpt->pstCancel))
   {
     pstRes->bCancelled = DM_TRUE;
-    if ((NULL != pcOut) && (uCap > 0u))
-    {
-      pcOut[0] = '\0';
-    }
     return DM_CANCELLED;
   }
 
-  stEff = *pstOpt;
-  if (0u == stEff.u32TimeoutMs)
+  stEffOpt = *pstEx->pstOpt;
+  if (0u == stEffOpt.u32TimeoutMs)
   {
-    stEff.u32TimeoutMs = DM_PROC_DEFAULT_TIMEOUT_MS;
+    stEffOpt.u32TimeoutMs = DM_PROC_DEFAULT_TIMEOUT_MS;
   }
-  if (0u == stEff.u32MaxOutBytes)
+  if (0u == stEffOpt.u32MaxOutBytes)
   {
-    stEff.u32MaxOutBytes = DM_PROC_DEFAULT_MAX_OUT;
+    stEffOpt.u32MaxOutBytes = DM_PROC_DEFAULT_MAX_OUT;
   }
-  return dm__plat_proc_run_isolated(&stEff, pcOut, uCap, puOutLen, pstRes);
+  stEffEx = *pstEx;
+  stEffEx.pstOpt = &stEffOpt;
+  return dm__plat_proc_run_isolated_ex(&stEffEx, pstIo, bReserveNul, pstRes);
+}
+
+int dm_proc_run_isolated(dm_in const dm_proc_opt_st *pstOpt, dm_out char *pcOut, dm_in size_t uCap,
+                         dm_out size_t *puOutLen, dm_out dm_proc_res_st *pstRes)
+{
+  dm_proc_run_ex_st stEx;
+  dm_proc_io_st stIo;
+
+  memset(&stEx, 0, sizeof(stEx));
+  memset(&stIo, 0, sizeof(stIo));
+  stEx.pstOpt = pstOpt;
+  stIo.pcOut = pcOut;
+  stIo.uOutCap = uCap;
+  stIo.puOutLen = puOutLen;
+  return dm__proc_run_isolated_impl(&stEx, &stIo, DM_FALSE, pstRes);
+}
+
+int dm_proc_run_isolated_ex(dm_in const dm_proc_run_ex_st *pstEx, dm_io dm_proc_io_st *pstIo,
+                            dm_out dm_proc_res_st *pstRes)
+{
+  return dm__proc_run_isolated_impl(pstEx, pstIo, DM_TRUE, pstRes);
 }
 
 int dm_proc_spawn(dm_in const dm_proc_opt_st *pstOpt, dm_in dm_proc_out_cb pfOut,

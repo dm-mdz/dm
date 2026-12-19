@@ -78,11 +78,36 @@ typedef void (*dm_proc_exit_cb)(dm_in int iExitCode, dm_in int iSig, dm_io void 
 int dm_proc_run_isolated(dm_in const dm_proc_opt_st *pstOpt, dm_out char *pcOut, dm_in size_t uCap,
                          dm_out size_t *puOutLen, dm_out dm_proc_res_st *pstRes);
 
+/* 同步隔离执行扩展配置（零初始化时与 dm_proc_run_isolated 行为完全一致） */
+typedef struct dm_proc_run_ex
+{
+  const dm_proc_opt_st *pstOpt; /* 必填：复用既有基础配置 */
+  bool_t bSearchPath;  /* DM_TRUE=允许按 PATH 查找 pcExe（Win SearchPathW / POSIX PATH 解析） */
+  bool_t bInheritEnv;  /* DM_TRUE 且 pstOpt->ppcEnv==NULL 时继承父进程环境（默认 DM_FALSE） */
+  const void *pvStdin; /* 可选一次性标准输入数据（写入后关闭子进程 stdin） */
+  size_t uStdinLen;    /* pvStdin 字节数（0=不提供 stdin） */
+} dm_proc_run_ex_st;
+
+/* 分离的 stdout / stderr 输出缓冲描述 */
+typedef struct dm_proc_io
+{
+  char *pcOut;      /* stdout 接收缓冲（可 NULL 表示丢弃） */
+  size_t uOutCap;   /* pcOut 容量（含末尾 '\0'） */
+  size_t *puOutLen; /* 实际写入 stdout 字节数（可 NULL） */
+  char *pcErr;      /* stderr 接收缓冲（pstOpt->bMergeStderr==DM_FALSE 时独立采集，可 NULL） */
+  size_t uErrCap;   /* pcErr 容量（含末尾 '\0'） */
+  size_t *puErrLen; /* 实际写入 stderr 字节数（可 NULL） */
+} dm_proc_io_st;
+
+/* 扩展同步隔离执行（支持 PATH/继承环境/stdin/独立 stderr，仅限工作线程调用） */
+int dm_proc_run_isolated_ex(dm_in const dm_proc_run_ex_st *pstEx, dm_io dm_proc_io_st *pstIo,
+                            dm_out dm_proc_res_st *pstRes);
+
 /* 常驻/受控长进程异步拉起（主线程调用，自动套 Win32 JobObject / POSIX 独立进程组） */
 int dm_proc_spawn(dm_in const dm_proc_opt_st *pstOpt, dm_in dm_proc_out_cb pfOut,
                   dm_in dm_proc_exit_cb pfExit, dm_io void *pvUser, dm_out dm_proc_st **ppstOut);
 
-/* 向异步子进程 stdin 写入数据（受背压上限控制，队列满返 DM_BUSY） */
+/* 向异步子进程 stdin 写入数据（单包超 16MiB 上限返 DM_RANGE，在途队列满返 DM_BUSY） */
 int dm_proc_write(dm_io dm_proc_st *pstProc, dm_in const void *pvData, dm_in uint32 u32Len);
 
 /* 获取异步子进程当前系统 PID（无效或已退返回 0） */

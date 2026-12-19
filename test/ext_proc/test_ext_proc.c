@@ -27,6 +27,9 @@
 
 #define TEST_MAX_OUT_4MB (4u * 1024u * 1024u)
 #define TEST_FLOOD_8MB (8u * 1024u * 1024u)
+#define TEST_LARGE_FRAME_BYTES (1536u * 1024u)
+#define TEST_TX_MAX_BYTES (16u * 1024u * 1024u)
+#define TEST_TX_CHUNK_1MB (1024u * 1024u)
 #define TEST_NS_PER_MS 1000000ull
 #define TEST_BUF_CAP 16384u
 
@@ -224,6 +227,65 @@ static int test__helper_echo_stdin(void)
   return 0;
 }
 
+static int test__helper_echo_raw(void)
+{
+  uint8 au8Buf[16384];
+#if defined(_WIN32)
+  HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
+  HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+
+  for (;;)
+  {
+    DWORD dwGot = 0u;
+    DWORD dwOff = 0u;
+
+    if ((0 == ReadFile(hIn, au8Buf, (DWORD)sizeof(au8Buf), &dwGot, NULL)) || (0u == dwGot))
+    {
+      break;
+    }
+    while (dwOff < dwGot)
+    {
+      DWORD dwWrote = 0u;
+      if ((0 == WriteFile(hOut, au8Buf + dwOff, dwGot - dwOff, &dwWrote, NULL)) || (0u == dwWrote))
+      {
+        return 1;
+      }
+      dwOff += dwWrote;
+    }
+  }
+  return 0;
+#else
+  for (;;)
+  {
+    ssize_t lGot = 0;
+    size_t uOff = 0u;
+
+    do
+    {
+      lGot = read(STDIN_FILENO, au8Buf, sizeof(au8Buf));
+    } while ((lGot < 0) && (EINTR == errno));
+    if (lGot <= 0)
+    {
+      break;
+    }
+    while (uOff < (size_t)lGot)
+    {
+      ssize_t lWrote = 0;
+      do
+      {
+        lWrote = write(STDOUT_FILENO, au8Buf + uOff, (size_t)lGot - uOff);
+      } while ((lWrote < 0) && (EINTR == errno));
+      if (lWrote <= 0)
+      {
+        return 1;
+      }
+      uOff += (size_t)lWrote;
+    }
+  }
+  return 0;
+#endif
+}
+
 static int test__helper_print_env(dm_in const char *pcKey)
 {
   const char *pcVal = (NULL != pcKey) ? getenv(pcKey) : NULL;
@@ -236,6 +298,133 @@ static int test__helper_print_env(dm_in const char *pcKey)
   {
     (void)fputs("(null)", stdout);
   }
+  (void)fflush(stdout);
+  return 0;
+}
+
+static int test__helper_split_out_err(void)
+{
+  (void)fputs("STDOUT_ONLY_PAYLOAD", stdout);
+  (void)fflush(stdout);
+  (void)fputs("STDERR_ONLY_PAYLOAD", stderr);
+  (void)fflush(stderr);
+  return 0;
+}
+
+static int test__helper_write_all(dm_in bool_t bIsStderr, dm_in const uint8 *pu8Buf,
+                                  dm_in size_t uLen)
+{
+  size_t uOff = 0u;
+#if defined(_WIN32)
+  HANDLE hDst = GetStdHandle((DM_TRUE == bIsStderr) ? STD_ERROR_HANDLE : STD_OUTPUT_HANDLE);
+
+  while (uOff < uLen)
+  {
+    DWORD dwWrote = 0u;
+    if ((0 == WriteFile(hDst, pu8Buf + uOff, (DWORD)(uLen - uOff), &dwWrote, NULL)) ||
+        (0u == dwWrote))
+    {
+      return 1;
+    }
+    uOff += (size_t)dwWrote;
+  }
+  return 0;
+#else
+  int iFd = (DM_TRUE == bIsStderr) ? STDERR_FILENO : STDOUT_FILENO;
+
+  while (uOff < uLen)
+  {
+    ssize_t lWrote = 0;
+    do
+    {
+      lWrote = write(iFd, pu8Buf + uOff, uLen - uOff);
+    } while ((lWrote < 0) && (EINTR == errno));
+    if (lWrote <= 0)
+    {
+      return 1;
+    }
+    uOff += (size_t)lWrote;
+  }
+  return 0;
+#endif
+}
+
+static int test__helper_stdin_split_io(void)
+{
+  uint8 au8Buf[16384];
+  uint8 au8Err[8192];
+#if defined(_WIN32)
+  HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
+
+  for (;;)
+  {
+    DWORD dwGot = 0u;
+    size_t uErrLen = 0u;
+    size_t uIdx = 0u;
+
+    if ((0 == ReadFile(hIn, au8Buf, (DWORD)sizeof(au8Buf), &dwGot, NULL)) || (0u == dwGot))
+    {
+      break;
+    }
+    if (0 != test__helper_write_all(DM_FALSE, au8Buf, (size_t)dwGot))
+    {
+      return 1;
+    }
+    uErrLen = ((size_t)dwGot / 2u);
+    if (uErrLen > sizeof(au8Err))
+    {
+      uErrLen = sizeof(au8Err);
+    }
+    for (uIdx = 0u; uIdx < uErrLen; uIdx++)
+    {
+      au8Err[uIdx] = (uint8)('a' + (au8Buf[uIdx * 2u] % 26u));
+    }
+    if ((uErrLen > 0u) && (0 != test__helper_write_all(DM_TRUE, au8Err, uErrLen)))
+    {
+      return 2;
+    }
+  }
+  return 0;
+#else
+  for (;;)
+  {
+    ssize_t lGot = 0;
+    size_t uErrLen = 0u;
+    size_t uIdx = 0u;
+
+    do
+    {
+      lGot = read(STDIN_FILENO, au8Buf, sizeof(au8Buf));
+    } while ((lGot < 0) && (EINTR == errno));
+    if (lGot <= 0)
+    {
+      break;
+    }
+    if (0 != test__helper_write_all(DM_FALSE, au8Buf, (size_t)lGot))
+    {
+      return 1;
+    }
+    uErrLen = ((size_t)lGot / 2u);
+    if (uErrLen > sizeof(au8Err))
+    {
+      uErrLen = sizeof(au8Err);
+    }
+    for (uIdx = 0u; uIdx < uErrLen; uIdx++)
+    {
+      au8Err[uIdx] = (uint8)('a' + (au8Buf[uIdx * 2u] % 26u));
+    }
+    if ((uErrLen > 0u) && (0 != test__helper_write_all(DM_TRUE, au8Err, uErrLen)))
+    {
+      return 2;
+    }
+  }
+  return 0;
+#endif
+}
+
+static int test__helper_exit_fast(void)
+{
+  (void)fputs("FAST_EXIT_OK", stdout);
   (void)fflush(stdout);
   return 0;
 }
@@ -270,9 +459,25 @@ static int test__maybe_run_helper(dm_in int argc, dm_in char **argv)
   {
     return test__helper_echo_stdin();
   }
+  if (0 == strcmp(argv[1], "--helper=echo_raw"))
+  {
+    return test__helper_echo_raw();
+  }
   if (0 == strcmp(argv[1], "--helper=print_env"))
   {
     return test__helper_print_env((argc >= 3) ? argv[2] : NULL);
+  }
+  if (0 == strcmp(argv[1], "--helper=split_out_err"))
+  {
+    return test__helper_split_out_err();
+  }
+  if (0 == strcmp(argv[1], "--helper=stdin_split_io"))
+  {
+    return test__helper_stdin_split_io();
+  }
+  if (0 == strcmp(argv[1], "--helper=exit_fast"))
+  {
+    return test__helper_exit_fast();
   }
   return -1;
 }
@@ -1176,6 +1381,746 @@ static void test__case_audit_regressions(void)
   return;
 }
 
+/* ============================ DM-013 大帧与背压错误码 ============================ */
+
+typedef struct test_large_rx_ctx
+{
+  uint8 *pu8Dst;
+  uint32 u32Cap;
+  uint32 u32Got;
+  bool_t bOverflow;
+} test_large_rx_ctx_st;
+
+static uint64 test__fnv1a64(dm_in const uint8 *pu8Data, dm_in uint32 u32Len)
+{
+  uint64 u64Hash = 14695981039346656037ull;
+  uint32 u32Idx = 0u;
+
+  for (u32Idx = 0u; u32Idx < u32Len; u32Idx++)
+  {
+    u64Hash ^= (uint64)pu8Data[u32Idx];
+    u64Hash *= 1099511628211ull;
+  }
+  return u64Hash;
+}
+
+static void test__large_on_out(dm_in const uint8 *pu8Data, dm_in uint32 u32Len, dm_io void *pvUser)
+{
+  test_large_rx_ctx_st *pstCtx = (test_large_rx_ctx_st *)pvUser;
+
+  if (NULL == pstCtx)
+  {
+    return;
+  }
+  if ((u32Len > pstCtx->u32Cap) || (pstCtx->u32Got > (pstCtx->u32Cap - u32Len)))
+  {
+    pstCtx->bOverflow = DM_TRUE;
+    dm_stop(dm_default_loop());
+    return;
+  }
+  memcpy(pstCtx->pu8Dst + pstCtx->u32Got, pu8Data, (size_t)u32Len);
+  pstCtx->u32Got += u32Len;
+  if (pstCtx->u32Got >= pstCtx->u32Cap)
+  {
+    dm_stop(dm_default_loop());
+  }
+  return;
+}
+
+static void test__sub_tx_large_frame_1_5mb(void)
+{
+  const char *apcArgs[2];
+  dm_proc_opt_st stOpt;
+  dm_proc_st *pstProc = NULL;
+  test_large_rx_ctx_st stRx;
+  uint8 *pu8Tx = NULL;
+  uint8 *pu8Rx = NULL;
+  uint32 u32Idx = 0u;
+  uint64 u64TxHash = 0u;
+  uint64 u64RxHash = 0u;
+
+  pu8Tx = (uint8 *)dm_malloc_tag((size_t)TEST_LARGE_FRAME_BYTES, DM_MEM_TAG_SCENARIO);
+  pu8Rx = (uint8 *)dm_malloc_tag((size_t)TEST_LARGE_FRAME_BYTES, DM_MEM_TAG_SCENARIO);
+  TEST_CHECK((NULL != pu8Tx) && (NULL != pu8Rx));
+  if ((NULL == pu8Tx) || (NULL == pu8Rx))
+  {
+    if (NULL != pu8Tx)
+    {
+      dm_free_tag(pu8Tx);
+    }
+    if (NULL != pu8Rx)
+    {
+      dm_free_tag(pu8Rx);
+    }
+    return;
+  }
+
+  for (u32Idx = 0u; u32Idx < TEST_LARGE_FRAME_BYTES; u32Idx++)
+  {
+    pu8Tx[u32Idx] = (uint8)(((u32Idx * 131u) + 17u) & 0xFFu);
+  }
+  pu8Tx[0] = 0x5Au;
+  pu8Tx[TEST_LARGE_FRAME_BYTES - 1u] = 0xA5u;
+  u64TxHash = test__fnv1a64(pu8Tx, TEST_LARGE_FRAME_BYTES);
+  memset(pu8Rx, 0, (size_t)TEST_LARGE_FRAME_BYTES);
+
+  apcArgs[0] = "--helper=echo_raw";
+  apcArgs[1] = NULL;
+  memset(&stOpt, 0, sizeof(stOpt));
+  memset(&stRx, 0, sizeof(stRx));
+  stOpt.pcExe = g_acSelfExe;
+  stOpt.ppcArgs = apcArgs;
+  stRx.pu8Dst = pu8Rx;
+  stRx.u32Cap = TEST_LARGE_FRAME_BYTES;
+
+  TEST_CHECK(DM_OK == dm_proc_spawn(&stOpt, test__large_on_out, NULL, &stRx, &pstProc));
+  TEST_CHECK(NULL != pstProc);
+  if (NULL != pstProc)
+  {
+    TEST_CHECK(DM_OK == dm_proc_write(pstProc, pu8Tx, TEST_LARGE_FRAME_BYTES));
+    test__run_loop_until(15000u);
+    TEST_CHECK(DM_FALSE == stRx.bOverflow);
+    TEST_CHECK(TEST_LARGE_FRAME_BYTES == stRx.u32Got);
+    TEST_CHECK(0x5Au == pu8Rx[0]);
+    TEST_CHECK(0xA5u == pu8Rx[TEST_LARGE_FRAME_BYTES - 1u]);
+    u64RxHash = test__fnv1a64(pu8Rx, stRx.u32Got);
+    TEST_CHECK(u64TxHash == u64RxHash);
+    TEST_CHECK(0 == memcmp(pu8Tx, pu8Rx, (size_t)TEST_LARGE_FRAME_BYTES));
+    dm_proc_free(pstProc);
+  }
+
+  dm_free_tag(pu8Rx);
+  dm_free_tag(pu8Tx);
+  return;
+}
+
+static void test__sub_tx_oversize_range(void)
+{
+  const char *apcArgs[2];
+  dm_proc_opt_st stOpt;
+  dm_proc_st *pstProc = NULL;
+  test_async_ctx_st stCtx;
+  uint8 *pu8Oversize = NULL;
+  int iRc = DM_OK;
+
+  pu8Oversize = (uint8 *)dm_malloc_tag((size_t)(TEST_TX_MAX_BYTES + 1u), DM_MEM_TAG_SCENARIO);
+  TEST_CHECK(NULL != pu8Oversize);
+  if (NULL == pu8Oversize)
+  {
+    return;
+  }
+  memset(pu8Oversize, 'X', 4096u);
+  pu8Oversize[TEST_TX_MAX_BYTES] = 'Z';
+
+  apcArgs[0] = "--helper=echo_raw";
+  apcArgs[1] = NULL;
+  memset(&stOpt, 0, sizeof(stOpt));
+  memset(&stCtx, 0, sizeof(stCtx));
+  stOpt.pcExe = g_acSelfExe;
+  stOpt.ppcArgs = apcArgs;
+
+  TEST_CHECK(DM_OK ==
+             dm_proc_spawn(&stOpt, test__async_on_out, test__async_on_exit, &stCtx, &pstProc));
+  TEST_CHECK(NULL != pstProc);
+  if (NULL != pstProc)
+  {
+    /* 1) 先验证正常小帧回显 */
+    stCtx.pcStopNeedle = "PRE_RANGE_OK\n";
+    TEST_CHECK(DM_OK == dm_proc_write(pstProc, "PRE_RANGE_OK\n", 13u));
+    test__run_loop_until(3000u);
+    TEST_CHECK(13u == stCtx.uLen);
+    TEST_CHECK(0 == strcmp(stCtx.acBuf, "PRE_RANGE_OK\n"));
+
+    /* 2) 单包 16 MiB + 1 必须前置返回 DM_RANGE（非 DM_BUSY），且绝不向 OS 管道写入任何字节 */
+    stCtx.uLen = 0u;
+    stCtx.acBuf[0] = '\0';
+    iRc = dm_proc_write(pstProc, pu8Oversize, TEST_TX_MAX_BYTES + 1u);
+    TEST_CHECK(DM_RANGE == iRc);
+    TEST_CHECK(DM_BUSY != iRc);
+
+    /* 3) 管道未被撕裂，紧接着写小帧必须完整且无任何 'X' 脏前缀 */
+    stCtx.pcStopNeedle = "POST_RANGE_INTACT\n";
+    TEST_CHECK(DM_OK == dm_proc_write(pstProc, "POST_RANGE_INTACT\n", 18u));
+    test__run_loop_until(3000u);
+    TEST_CHECK(18u == stCtx.uLen);
+    TEST_CHECK(0 == strcmp(stCtx.acBuf, "POST_RANGE_INTACT\n"));
+
+    dm_proc_free(pstProc);
+  }
+
+  dm_free_tag(pu8Oversize);
+  return;
+}
+
+static void test__sub_tx_backpressure_busy(void)
+{
+  const char *apcArgs[3];
+  dm_proc_opt_st stOpt;
+  dm_proc_st *pstProc = NULL;
+  uint8 *pu8Chunk = NULL;
+  uint32 u32OkCount = 0u;
+  uint32 u32Iter = 0u;
+  int iLastRc = DM_OK;
+
+  pu8Chunk = (uint8 *)dm_malloc_tag((size_t)TEST_TX_CHUNK_1MB, DM_MEM_TAG_SCENARIO);
+  TEST_CHECK(NULL != pu8Chunk);
+  if (NULL == pu8Chunk)
+  {
+    return;
+  }
+  memset(pu8Chunk, 'B', (size_t)TEST_TX_CHUNK_1MB);
+
+  apcArgs[0] = "--helper=sleep_silent";
+  apcArgs[1] = "10000";
+  apcArgs[2] = NULL;
+  memset(&stOpt, 0, sizeof(stOpt));
+  stOpt.pcExe = g_acSelfExe;
+  stOpt.ppcArgs = apcArgs;
+
+  TEST_CHECK(DM_OK == dm_proc_spawn(&stOpt, NULL, NULL, NULL, &pstProc));
+  TEST_CHECK(NULL != pstProc);
+  if (NULL != pstProc)
+  {
+    for (u32Iter = 0u; u32Iter < 24u; u32Iter++)
+    {
+      iLastRc = dm_proc_write(pstProc, pu8Chunk, TEST_TX_CHUNK_1MB);
+      if (DM_OK != iLastRc)
+      {
+        break;
+      }
+      u32OkCount++;
+    }
+    TEST_CHECK(u32OkCount >= 16u);
+    TEST_CHECK(DM_BUSY == iLastRc);
+    TEST_CHECK(DM_RANGE != iLastRc);
+    dm_proc_free(pstProc);
+  }
+
+  dm_free_tag(pu8Chunk);
+  return;
+}
+
+static void test__case_tx_large_and_backpressure(void)
+{
+  TEST_CASE("TC-DM-013 tx_large_frame_1_5mb_range_and_busy_backpressure");
+  test__sub_tx_large_frame_1_5mb();
+  test__sub_tx_oversize_range();
+  test__sub_tx_backpressure_busy();
+  return;
+}
+
+/* ============================ DM-015 扩展同步隔离执行 ============================ */
+
+typedef struct test_iso_ex_job
+{
+  dm_proc_opt_st stOpt;
+  dm_proc_run_ex_st stEx;
+  dm_proc_io_st stIo;
+  bool_t bNullIo;
+  size_t uOutLen;
+  size_t uErrLen;
+  dm_proc_res_st stRes;
+  int iRc;
+  uint64 u64ElapsedMs;
+} test_iso_ex_job_st;
+
+static void test__iso_ex_thread_fn(dm_io void *pvArg)
+{
+  test_iso_ex_job_st *pstJob = (test_iso_ex_job_st *)pvArg;
+  uint64 u64T0 = test__now_ms();
+
+  pstJob->stEx.pstOpt = &pstJob->stOpt;
+  if (DM_FALSE == pstJob->bNullIo)
+  {
+    pstJob->stIo.puOutLen = &pstJob->uOutLen;
+    pstJob->stIo.puErrLen = &pstJob->uErrLen;
+  }
+  pstJob->iRc = dm_proc_run_isolated_ex(
+      &pstJob->stEx, (DM_TRUE == pstJob->bNullIo) ? NULL : &pstJob->stIo, &pstJob->stRes);
+  pstJob->u64ElapsedMs = test__now_ms() - u64T0;
+  return;
+}
+
+static void test__run_ex_in_worker(dm_io test_iso_ex_job_st *pstJob)
+{
+  dm_thread_t stTid;
+
+  TEST_CHECK(0 == dm_thread_create(&stTid, test__iso_ex_thread_fn, pstJob));
+  (void)dm_thread_join(&stTid);
+  return;
+}
+
+static void test__sub_dm015_compat_and_guards(void)
+{
+  const char *apcArgs[2];
+  char acOut[128];
+  dm_proc_opt_st stOpt;
+  dm_proc_run_ex_st stEx;
+  dm_proc_io_st stIo;
+  dm_proc_res_st stRes;
+  test_iso_ex_job_st stJob;
+
+  /* 1) 主线程调用护栏必须返回 DM_PERM */
+  apcArgs[0] = "--helper=exit_fast";
+  apcArgs[1] = NULL;
+  memset(&stOpt, 0, sizeof(stOpt));
+  memset(&stEx, 0, sizeof(stEx));
+  memset(&stIo, 0, sizeof(stIo));
+  memset(&stRes, 0, sizeof(stRes));
+  stOpt.pcExe = g_acSelfExe;
+  stOpt.ppcArgs = apcArgs;
+  stEx.pstOpt = &stOpt;
+  stIo.pcOut = acOut;
+  stIo.uOutCap = sizeof(acOut);
+  TEST_CHECK(DM_PERM == dm_proc_run_isolated_ex(&stEx, &stIo, &stRes));
+
+  /* 2) 零初始化 dm_proc_run_ex_st 等价原函数（兼容 + pstIo==NULL 丢弃模式） */
+  memset(&stJob, 0, sizeof(stJob));
+  memset(acOut, 0, sizeof(acOut));
+  stJob.stOpt.pcExe = g_acSelfExe;
+  stJob.stOpt.ppcArgs = apcArgs;
+  stJob.stIo.pcOut = acOut;
+  stJob.stIo.uOutCap = sizeof(acOut);
+  test__run_ex_in_worker(&stJob);
+  TEST_CHECK(DM_OK == stJob.iRc);
+  TEST_CHECK(0 == stJob.stRes.iExitCode);
+  TEST_CHECK(0 == strcmp(acOut, "FAST_EXIT_OK"));
+  TEST_CHECK(12u == stJob.uOutLen);
+  TEST_CHECK(DM_FALSE == stJob.stRes.bTruncated);
+
+  memset(&stJob, 0, sizeof(stJob));
+  stJob.stOpt.pcExe = g_acSelfExe;
+  stJob.stOpt.ppcArgs = apcArgs;
+  stJob.bNullIo = DM_TRUE;
+  test__run_ex_in_worker(&stJob);
+  TEST_CHECK(DM_OK == stJob.iRc);
+  TEST_CHECK(0 == stJob.stRes.iExitCode);
+  TEST_CHECK(DM_FALSE == stJob.stRes.bTruncated);
+
+  /* 3) 参数非法拦截（工作线程） */
+  memset(&stJob, 0, sizeof(stJob));
+  stJob.stOpt.pcExe = g_acSelfExe;
+  stJob.stOpt.ppcArgs = apcArgs;
+  stJob.stEx.pvStdin = NULL;
+  stJob.stEx.uStdinLen = 16u;
+  test__run_ex_in_worker(&stJob);
+  TEST_CHECK(DM_INVALID == stJob.iRc);
+
+  memset(&stJob, 0, sizeof(stJob));
+  stJob.stOpt.pcExe = g_acSelfExe;
+  stJob.stOpt.ppcArgs = apcArgs;
+  stJob.stIo.pcErr = NULL;
+  stJob.stIo.uErrCap = 32u;
+  test__run_ex_in_worker(&stJob);
+  TEST_CHECK(DM_INVALID == stJob.iRc);
+  return;
+}
+
+static void test__sub_dm015_search_path(void)
+{
+  char acOut[256];
+  test_iso_ex_job_st stJob;
+#if defined(_WIN32)
+  const char *apcCmdArgs[3];
+
+  apcCmdArgs[0] = "/c";
+  apcCmdArgs[1] = "echo DM015_PATH_OK";
+  apcCmdArgs[2] = NULL;
+
+  /* 1) bSearchPath=DM_TRUE 支持裸命令 cmd（自动补 .exe）与 cmd.exe */
+  memset(&stJob, 0, sizeof(stJob));
+  memset(acOut, 0, sizeof(acOut));
+  stJob.stOpt.pcExe = "cmd";
+  stJob.stOpt.ppcArgs = apcCmdArgs;
+  stJob.stOpt.bHideWindow = DM_TRUE;
+  stJob.stEx.bSearchPath = DM_TRUE;
+  stJob.stIo.pcOut = acOut;
+  stJob.stIo.uOutCap = sizeof(acOut);
+  test__run_ex_in_worker(&stJob);
+  TEST_CHECK(DM_OK == stJob.iRc);
+  TEST_CHECK(0 == stJob.stRes.iExitCode);
+  TEST_CHECK(NULL != strstr(acOut, "DM015_PATH_OK"));
+
+  memset(&stJob, 0, sizeof(stJob));
+  memset(acOut, 0, sizeof(acOut));
+  stJob.stOpt.pcExe = "cmd.exe";
+  stJob.stOpt.ppcArgs = apcCmdArgs;
+  stJob.stOpt.bHideWindow = DM_TRUE;
+  stJob.stEx.bSearchPath = DM_TRUE;
+  stJob.stIo.pcOut = acOut;
+  stJob.stIo.uOutCap = sizeof(acOut);
+  test__run_ex_in_worker(&stJob);
+  TEST_CHECK(DM_OK == stJob.iRc);
+  TEST_CHECK(0 == stJob.stRes.iExitCode);
+  TEST_CHECK(NULL != strstr(acOut, "DM015_PATH_OK"));
+
+  /* 2) bSearchPath=DM_FALSE 时裸名不走 PATH 补全 */
+  memset(&stJob, 0, sizeof(stJob));
+  memset(acOut, 0, sizeof(acOut));
+  stJob.stOpt.pcExe = "cmd";
+  stJob.stOpt.ppcArgs = apcCmdArgs;
+  stJob.stEx.bSearchPath = DM_FALSE;
+  stJob.stIo.pcOut = acOut;
+  stJob.stIo.uOutCap = sizeof(acOut);
+  test__run_ex_in_worker(&stJob);
+  TEST_CHECK(DM_NOT_FOUND == stJob.iRc);
+#else
+  const char *apcShArgs[3];
+
+  apcShArgs[0] = "-c";
+  apcShArgs[1] = "printf DM015_PATH_OK";
+  apcShArgs[2] = NULL;
+
+  /* 1) bSearchPath=DM_TRUE 查找 sh */
+  memset(&stJob, 0, sizeof(stJob));
+  memset(acOut, 0, sizeof(acOut));
+  stJob.stOpt.pcExe = "sh";
+  stJob.stOpt.ppcArgs = apcShArgs;
+  stJob.stEx.bSearchPath = DM_TRUE;
+  stJob.stIo.pcOut = acOut;
+  stJob.stIo.uOutCap = sizeof(acOut);
+  test__run_ex_in_worker(&stJob);
+  TEST_CHECK(DM_OK == stJob.iRc);
+  TEST_CHECK(0 == stJob.stRes.iExitCode);
+  TEST_CHECK(0 == strcmp(acOut, "DM015_PATH_OK"));
+
+  /* 2) bSearchPath=DM_FALSE 时裸名不查 PATH 返回 DM_NOT_FOUND */
+  memset(&stJob, 0, sizeof(stJob));
+  memset(acOut, 0, sizeof(acOut));
+  stJob.stOpt.pcExe = "sh";
+  stJob.stOpt.ppcArgs = apcShArgs;
+  stJob.stEx.bSearchPath = DM_FALSE;
+  stJob.stIo.pcOut = acOut;
+  stJob.stIo.uOutCap = sizeof(acOut);
+  test__run_ex_in_worker(&stJob);
+  TEST_CHECK(DM_NOT_FOUND == stJob.iRc);
+#endif
+
+  /* 3) 不存在的命令必须返回 DM_NOT_FOUND */
+  memset(&stJob, 0, sizeof(stJob));
+  memset(acOut, 0, sizeof(acOut));
+  stJob.stOpt.pcExe = "dm_nonexistent_cmd_987654";
+  stJob.stEx.bSearchPath = DM_TRUE;
+  stJob.stIo.pcOut = acOut;
+  stJob.stIo.uOutCap = sizeof(acOut);
+  test__run_ex_in_worker(&stJob);
+  TEST_CHECK(DM_NOT_FOUND == stJob.iRc);
+  return;
+}
+
+static void test__sub_dm015_inherit_env(void)
+{
+  const char *apcEnvArgs[3];
+  const char *apcOverrideEnv[2];
+  char acOut[128];
+  test_iso_ex_job_st stJob;
+
+#if defined(_WIN32)
+  TEST_CHECK(0 != SetEnvironmentVariableA("DM_TEST_INHERIT_SECRET", "secret_dm015_ok"));
+#else
+  TEST_CHECK(0 == setenv("DM_TEST_INHERIT_SECRET", "secret_dm015_ok", 1));
+#endif
+
+  apcEnvArgs[0] = "--helper=print_env";
+  apcEnvArgs[1] = "DM_TEST_INHERIT_SECRET";
+  apcEnvArgs[2] = NULL;
+
+  /* 1) 默认零初始化（bInheritEnv=DM_FALSE）：绝不泄露宿主自定义环境变量 */
+  memset(&stJob, 0, sizeof(stJob));
+  memset(acOut, 0, sizeof(acOut));
+  stJob.stOpt.pcExe = g_acSelfExe;
+  stJob.stOpt.ppcArgs = apcEnvArgs;
+  stJob.stIo.pcOut = acOut;
+  stJob.stIo.uOutCap = sizeof(acOut);
+  test__run_ex_in_worker(&stJob);
+  TEST_CHECK(DM_OK == stJob.iRc);
+  TEST_CHECK(0 == strcmp(acOut, "(null)"));
+
+  /* 2) 显式 bInheritEnv=DM_TRUE 且 ppcEnv==NULL：继承宿主环境 */
+  memset(&stJob, 0, sizeof(stJob));
+  memset(acOut, 0, sizeof(acOut));
+  stJob.stOpt.pcExe = g_acSelfExe;
+  stJob.stOpt.ppcArgs = apcEnvArgs;
+  stJob.stEx.bInheritEnv = DM_TRUE;
+  stJob.stIo.pcOut = acOut;
+  stJob.stIo.uOutCap = sizeof(acOut);
+  test__run_ex_in_worker(&stJob);
+  TEST_CHECK(DM_OK == stJob.iRc);
+  TEST_CHECK(0 == strcmp(acOut, "secret_dm015_ok"));
+
+  /* 3) 显式 ppcEnv 优先于 bInheritEnv=DM_TRUE */
+  apcOverrideEnv[0] = "DM_TEST_INHERIT_SECRET=explicit_wins";
+  apcOverrideEnv[1] = NULL;
+  memset(&stJob, 0, sizeof(stJob));
+  memset(acOut, 0, sizeof(acOut));
+  stJob.stOpt.pcExe = g_acSelfExe;
+  stJob.stOpt.ppcArgs = apcEnvArgs;
+  stJob.stOpt.ppcEnv = apcOverrideEnv;
+  stJob.stEx.bInheritEnv = DM_TRUE;
+  stJob.stIo.pcOut = acOut;
+  stJob.stIo.uOutCap = sizeof(acOut);
+  test__run_ex_in_worker(&stJob);
+  TEST_CHECK(DM_OK == stJob.iRc);
+  TEST_CHECK(0 == strcmp(acOut, "explicit_wins"));
+
+#if defined(_WIN32)
+  (void)SetEnvironmentVariableA("DM_TEST_INHERIT_SECRET", NULL);
+#else
+  (void)unsetenv("DM_TEST_INHERIT_SECRET");
+#endif
+  return;
+}
+
+static void test__sub_dm015_split_stderr_and_trunc(void)
+{
+  const char *apcArgs[2];
+  char acOut[128];
+  char acErr[128];
+  char acSmallErr[8];
+  test_iso_ex_job_st stJob;
+
+  apcArgs[0] = "--helper=split_out_err";
+  apcArgs[1] = NULL;
+
+  /* 1) bMergeStderr=DM_FALSE 时 stdout / stderr 完全独立采集并 NUL 终止 */
+  memset(&stJob, 0, sizeof(stJob));
+  memset(acOut, 0x55, sizeof(acOut));
+  memset(acErr, 0x55, sizeof(acErr));
+  stJob.stOpt.pcExe = g_acSelfExe;
+  stJob.stOpt.ppcArgs = apcArgs;
+  stJob.stOpt.bMergeStderr = DM_FALSE;
+  stJob.stIo.pcOut = acOut;
+  stJob.stIo.uOutCap = sizeof(acOut);
+  stJob.stIo.pcErr = acErr;
+  stJob.stIo.uErrCap = sizeof(acErr);
+  test__run_ex_in_worker(&stJob);
+  TEST_CHECK(DM_OK == stJob.iRc);
+  TEST_CHECK(0 == stJob.stRes.iExitCode);
+  TEST_CHECK(0 == strcmp(acOut, "STDOUT_ONLY_PAYLOAD"));
+  TEST_CHECK(0 == strcmp(acErr, "STDERR_ONLY_PAYLOAD"));
+  TEST_CHECK(19u == stJob.uOutLen);
+  TEST_CHECK(19u == stJob.uErrLen);
+  TEST_CHECK(DM_FALSE == stJob.stRes.bTruncated);
+
+  /* 2) stderr 缓冲过小时安全截断并保证末尾 '\0' 终止 + bTruncated=DM_TRUE */
+  memset(&stJob, 0, sizeof(stJob));
+  memset(acOut, 0, sizeof(acOut));
+  memset(acSmallErr, 0x55, sizeof(acSmallErr));
+  stJob.stOpt.pcExe = g_acSelfExe;
+  stJob.stOpt.ppcArgs = apcArgs;
+  stJob.stOpt.bMergeStderr = DM_FALSE;
+  stJob.stIo.pcOut = acOut;
+  stJob.stIo.uOutCap = sizeof(acOut);
+  stJob.stIo.pcErr = acSmallErr;
+  stJob.stIo.uErrCap = sizeof(acSmallErr);
+  test__run_ex_in_worker(&stJob);
+  TEST_CHECK(DM_OK == stJob.iRc);
+  TEST_CHECK(0 == stJob.stRes.iExitCode);
+  TEST_CHECK(0 == strcmp(acOut, "STDOUT_ONLY_PAYLOAD"));
+  TEST_CHECK(7u == stJob.uErrLen);
+  TEST_CHECK('\0' == acSmallErr[7]);
+  TEST_CHECK(0 == strcmp(acSmallErr, "STDERR_"));
+  TEST_CHECK(DM_TRUE == stJob.stRes.bTruncated);
+
+  /* 3) bMergeStderr=DM_TRUE 时 stderr 合并到 stdout，pcErr 保持空串 */
+  memset(&stJob, 0, sizeof(stJob));
+  memset(acOut, 0, sizeof(acOut));
+  memset(acErr, 0x55, sizeof(acErr));
+  stJob.stOpt.pcExe = g_acSelfExe;
+  stJob.stOpt.ppcArgs = apcArgs;
+  stJob.stOpt.bMergeStderr = DM_TRUE;
+  stJob.stIo.pcOut = acOut;
+  stJob.stIo.uOutCap = sizeof(acOut);
+  stJob.stIo.pcErr = acErr;
+  stJob.stIo.uErrCap = sizeof(acErr);
+  test__run_ex_in_worker(&stJob);
+  TEST_CHECK(DM_OK == stJob.iRc);
+  TEST_CHECK(0 == stJob.stRes.iExitCode);
+  TEST_CHECK(NULL != strstr(acOut, "STDOUT_ONLY_PAYLOAD"));
+  TEST_CHECK(NULL != strstr(acOut, "STDERR_ONLY_PAYLOAD"));
+  TEST_CHECK(0u == stJob.uErrLen);
+  TEST_CHECK('\0' == acErr[0]);
+  return;
+}
+
+static void test__sub_dm015_large_stdin_no_deadlock(void)
+{
+  const size_t uStdinBytes = 256u * 1024u;
+  const size_t uOutCap = uStdinBytes + 1u;
+  const size_t uErrCap = (uStdinBytes / 2u) + 1u;
+  const char *apcSplitArgs[2];
+  const char *apcFastArgs[2];
+  uint8 *pu8In = NULL;
+  char *pcOut = NULL;
+  char *pcErr = NULL;
+  char acSmallOut[64];
+  size_t uIdx = 0u;
+  uint64 u64InHash = 0u;
+  uint64 u64OutHash = 0u;
+  test_iso_ex_job_st stJob;
+
+  pu8In = (uint8 *)dm_malloc_tag(uStdinBytes, DM_MEM_TAG_SCENARIO);
+  pcOut = (char *)dm_malloc_tag(uOutCap, DM_MEM_TAG_SCENARIO);
+  pcErr = (char *)dm_malloc_tag(uErrCap, DM_MEM_TAG_SCENARIO);
+  TEST_CHECK((NULL != pu8In) && (NULL != pcOut) && (NULL != pcErr));
+  if ((NULL == pu8In) || (NULL == pcOut) || (NULL == pcErr))
+  {
+    if (NULL != pu8In)
+    {
+      dm_free_tag(pu8In);
+    }
+    if (NULL != pcOut)
+    {
+      dm_free_tag(pcOut);
+    }
+    if (NULL != pcErr)
+    {
+      dm_free_tag(pcErr);
+    }
+    return;
+  }
+
+  for (uIdx = 0u; uIdx < uStdinBytes; uIdx++)
+  {
+    pu8In[uIdx] = (uint8)('A' + (uIdx % 26u));
+  }
+  u64InHash = test__fnv1a64(pu8In, (uint32)uStdinBytes);
+
+  /* 1) 256KB stdin + 256KB stdout + 128KB stderr 三管道并发无死锁 */
+  apcSplitArgs[0] = "--helper=stdin_split_io";
+  apcSplitArgs[1] = NULL;
+  memset(&stJob, 0, sizeof(stJob));
+  stJob.stOpt.pcExe = g_acSelfExe;
+  stJob.stOpt.ppcArgs = apcSplitArgs;
+  stJob.stOpt.u32TimeoutMs = 10000u;
+  stJob.stOpt.bMergeStderr = DM_FALSE;
+  stJob.stEx.pvStdin = pu8In;
+  stJob.stEx.uStdinLen = uStdinBytes;
+  stJob.stIo.pcOut = pcOut;
+  stJob.stIo.uOutCap = uOutCap;
+  stJob.stIo.pcErr = pcErr;
+  stJob.stIo.uErrCap = uErrCap;
+  test__run_ex_in_worker(&stJob);
+
+  TEST_CHECK(DM_OK == stJob.iRc);
+  TEST_CHECK(0 == stJob.stRes.iExitCode);
+  TEST_CHECK(DM_FALSE == stJob.stRes.bTimedOut);
+  TEST_CHECK(DM_FALSE == stJob.stRes.bTruncated);
+  TEST_CHECK(uStdinBytes == stJob.uOutLen);
+  TEST_CHECK((uStdinBytes / 2u) == stJob.uErrLen);
+  TEST_CHECK('\0' == pcOut[stJob.uOutLen]);
+  TEST_CHECK('\0' == pcErr[stJob.uErrLen]);
+  u64OutHash = test__fnv1a64((const uint8 *)pcOut, (uint32)stJob.uOutLen);
+  TEST_CHECK(u64InHash == u64OutHash);
+  TEST_CHECK('a' <= pcErr[0] && pcErr[0] <= 'z');
+
+  /* 2) 子进程未读 stdin 即快速退出（broken pipe / EPIPE 不崩溃不阻塞） */
+  apcFastArgs[0] = "--helper=exit_fast";
+  apcFastArgs[1] = NULL;
+  memset(&stJob, 0, sizeof(stJob));
+  memset(acSmallOut, 0, sizeof(acSmallOut));
+  stJob.stOpt.pcExe = g_acSelfExe;
+  stJob.stOpt.ppcArgs = apcFastArgs;
+  stJob.stOpt.u32TimeoutMs = 5000u;
+  stJob.stEx.pvStdin = pu8In;
+  stJob.stEx.uStdinLen = uStdinBytes;
+  stJob.stIo.pcOut = acSmallOut;
+  stJob.stIo.uOutCap = sizeof(acSmallOut);
+  test__run_ex_in_worker(&stJob);
+
+  TEST_CHECK(DM_OK == stJob.iRc);
+  TEST_CHECK(0 == stJob.stRes.iExitCode);
+  TEST_CHECK(0 == strcmp(acSmallOut, "FAST_EXIT_OK"));
+
+  dm_free_tag(pcErr);
+  dm_free_tag(pcOut);
+  dm_free_tag(pu8In);
+  return;
+}
+
+static void test__sub_dm015_cancel_and_timeout(void)
+{
+  const size_t uBigStdin = 256u * 1024u;
+  const char *apcSleepArgs[3];
+  dm_proc_cancel_st stCancel = DM_PROC_CANCEL_INIT;
+  uint8 *pu8In = NULL;
+  char acOut[64];
+  char acErr[64];
+  test_iso_ex_job_st stJob;
+  dm_thread_t stTid;
+  uint64 u64CancelAt = 0u;
+  uint64 u64LatencyMs = 0u;
+
+  pu8In = (uint8 *)dm_malloc_tag(uBigStdin, DM_MEM_TAG_SCENARIO);
+  TEST_CHECK(NULL != pu8In);
+  if (NULL == pu8In)
+  {
+    return;
+  }
+  memset(pu8In, 'S', uBigStdin);
+
+  apcSleepArgs[0] = "--helper=sleep_silent";
+  apcSleepArgs[1] = "10000";
+  apcSleepArgs[2] = NULL;
+
+  /* 1) 大 stdin 阻塞等待期间跨线程取消，必须毫秒级整树强杀返回 DM_CANCELLED 且零 UAF */
+  memset(&stJob, 0, sizeof(stJob));
+  stJob.stOpt.pcExe = g_acSelfExe;
+  stJob.stOpt.ppcArgs = apcSleepArgs;
+  stJob.stOpt.u32TimeoutMs = 15000u;
+  stJob.stOpt.pstCancel = &stCancel;
+  stJob.stEx.pvStdin = pu8In;
+  stJob.stEx.uStdinLen = uBigStdin;
+  stJob.stIo.pcOut = acOut;
+  stJob.stIo.uOutCap = sizeof(acOut);
+  stJob.stIo.pcErr = acErr;
+  stJob.stIo.uErrCap = sizeof(acErr);
+
+  TEST_CHECK(0 == dm_thread_create(&stTid, test__iso_ex_thread_fn, &stJob));
+  dm_sleep(100u);
+  u64CancelAt = test__now_ms();
+  dm_proc_cancel_set(&stCancel);
+  (void)dm_thread_join(&stTid);
+  u64LatencyMs = test__now_ms() - u64CancelAt;
+
+  TEST_CHECK(DM_CANCELLED == stJob.iRc);
+  TEST_CHECK(DM_TRUE == stJob.stRes.bCancelled);
+  TEST_CHECK(DM_FALSE == stJob.stRes.bTimedOut);
+  TEST_CHECK(u64LatencyMs < 600u);
+
+  /* 2) 大 stdin 阻塞期间总超时强杀 */
+  memset(&stJob, 0, sizeof(stJob));
+  stJob.stOpt.pcExe = g_acSelfExe;
+  stJob.stOpt.ppcArgs = apcSleepArgs;
+  stJob.stOpt.u32TimeoutMs = 350u;
+  stJob.stEx.pvStdin = pu8In;
+  stJob.stEx.uStdinLen = uBigStdin;
+  stJob.stIo.pcOut = acOut;
+  stJob.stIo.uOutCap = sizeof(acOut);
+  stJob.stIo.pcErr = acErr;
+  stJob.stIo.uErrCap = sizeof(acErr);
+  test__run_ex_in_worker(&stJob);
+
+  TEST_CHECK(DM_OK == stJob.iRc);
+  TEST_CHECK(DM_TRUE == stJob.stRes.bTimedOut);
+  TEST_CHECK(DM_FALSE == stJob.stRes.bCancelled);
+
+  dm_free_tag(pu8In);
+  return;
+}
+
+static void test__case_dm015_run_isolated_ex(void)
+{
+  TEST_CASE("TC-DM-015 run_isolated_ex (PATH, inherit env, large stdin, split stderr, cancel)");
+  test__sub_dm015_compat_and_guards();
+  test__sub_dm015_search_path();
+  test__sub_dm015_inherit_env();
+  test__sub_dm015_split_stderr_and_trunc();
+  test__sub_dm015_large_stdin_no_deadlock();
+  test__sub_dm015_cancel_and_timeout();
+  return;
+}
+
 /* ============================ 主入口 ============================ */
 
 int main(int argc, char **argv)
@@ -1239,6 +2184,14 @@ int main(int argc, char **argv)
   if ((NULL == pcCase) || (0 == strcmp(pcCase, "audit_regressions")))
   {
     test__case_audit_regressions();
+  }
+  if ((NULL == pcCase) || (0 == strcmp(pcCase, "tx_large_and_backpressure")))
+  {
+    test__case_tx_large_and_backpressure();
+  }
+  if ((NULL == pcCase) || (0 == strcmp(pcCase, "dm015_run_isolated_ex")))
+  {
+    test__case_dm015_run_isolated_ex();
   }
 
   /* 排空共享定时器的异步 close 回调并关闭默认 loop，确保 0 句柄与 0 字节泄漏 */

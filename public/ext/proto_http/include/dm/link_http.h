@@ -80,11 +80,25 @@ typedef void (*dm_ws_msg_cb)(dm_in dm_conn_id_t u64ConnID, dm_in bool_t bBinary,
 typedef void (*dm_ws_close_cb)(dm_in dm_conn_id_t u64ConnID, dm_in uint16 u16Code,
                                dm_io void *pvUser);
 
+/* 扩展 HTTP 响应描述包（2 参数满足 T-RULE-11，支持附加自定义响应头） */
+typedef struct dm_http_resp
+{
+  int iStatus;                            /* HTTP 状态码（100..599） */
+  const char *pcContentType;              /* Content-Type 头值（NULL/空串默认 octet-stream） */
+  const dm_http_hdr_kv_st *pastExtraHdrs; /* 可选额外响应头数组（仅借用，如 CORS/Cache-Control） */
+  uint32 u32ExtraHdrCount;                /* 额外响应头数量（pastExtraHdrs==NULL 时须为 0） */
+  const void *pvBody;                     /* 响应体只读指针（u32BodyLen==0 时可 NULL） */
+  uint32 u32BodyLen;                      /* 响应体字节数 */
+} dm_http_resp_st;
+
 /* 设置 HTTP/WS 限额与安全策略（NULL 恢复默认） */
 int dm_http_config_set(dm_in const dm_http_opt_st *pstOpt);
 
 /* 注册 HTTP(6) / WS(7) 扩展协议插件到 dm_link（幂等），随后即可 dm_link_listen */
 int dm_ext_http_register(void);
+
+/* 重置 HTTP/WS 已注册路由与空闲态（仅在无活跃监听与连接时生效，忙碌返 DM_BUSY） */
+int dm_ext_http_reset(void);
 
 /* 查询最近一次 dm_link_listen(DM_LINK_PROTO_HTTP, ..., 0) 实际绑定的操作系统临时端口 */
 uint16 dm_http_last_bound_port(void);
@@ -102,6 +116,9 @@ const char *dm_http_req_header_get(dm_in const dm_http_req_st *pstReq, dm_in con
 /* 回复完整 HTTP 响应（自动补 Content-Length / Connection 头） */
 int dm_http_reply(dm_in dm_conn_id_t u64ConnID, dm_in int iStatus, dm_in const char *pcContentType,
                   dm_in const void *pvBody, dm_in uint32 u32Len);
+
+/* 回复完整 HTTP 响应（支持自定义响应头；校验 RFC 7230 头名/禁 CRLF/禁冲突保留头） */
+int dm_http_reply_ex(dm_in dm_conn_id_t u64ConnID, dm_in const dm_http_resp_st *pstResp);
 
 /* 将 HTTP 连接切换为 SSE 流式通道（写 200 text/event-stream + Cache-Control: no-cache） */
 int dm_http_sse_begin(dm_in dm_conn_id_t u64ConnID);

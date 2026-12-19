@@ -162,7 +162,7 @@ void dm__posix_clear_cloexec(dm_in int iFd)
   return;
 }
 
-static char **dm__posix_host_environ(void)
+char **dm__posix_host_environ(void)
 {
 #if defined(__APPLE__)
   char ***pppcEnv = _NSGetEnviron();

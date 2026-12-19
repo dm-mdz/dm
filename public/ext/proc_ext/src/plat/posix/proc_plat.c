@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -34,6 +35,7 @@
 #define DM__POSIX_POLL_SLICE_MS 20u
 #define DM__POSIX_MAX_KILL_DEPTH 8u
 #define DM__POSIX_CHILD_PID_CAP 128
+#define DM__POSIX_STDIN_CHUNK_BYTES 65536u
 
 typedef struct dm__posix_proc
 {
@@ -52,7 +54,161 @@ typedef struct dm__posix_drain_ctx
   bool_t bTruncated;
 } dm__posix_drain_ctx_st;
 
+typedef struct dm__posix_spawn_cfg
+{
+  const dm_proc_opt_st *pstOpt;
+  bool_t bWithStdin;
+  bool_t bCaptureStderr;
+  bool_t bSearchPath;
+  bool_t bInheritEnv;
+} dm__posix_spawn_cfg_st;
+
+typedef struct dm__posix_spawn_out
+{
+  pid_t tPid;
+  int iInFd;
+  int iOutFd;
+  int iErrFd;
+} dm__posix_spawn_out_st;
+
+typedef struct dm__posix_io_loop
+{
+  int iInFd;
+  int iOutFd;
+  int iErrFd;
+  const uint8 *pu8Stdin;
+  size_t uStdinLen;
+  size_t uStdinOff;
+  bool_t bOutEof;
+  bool_t bErrEof;
+  dm__posix_drain_ctx_st stOut;
+  dm__posix_drain_ctx_st stErr;
+} dm__posix_io_loop_st;
+
 /* ============================ 通用 POSIX 辅助 ============================ */
+
+#if !defined(F_SETNOSIGPIPE)
+static dm_once_t g_stPosixSigpipeOnce = DM_ONCE_INIT;
+
+static void dm__posix_ignore_sigpipe_once(void)
+{
+  struct sigaction stOld;
+  struct sigaction stAct;
+
+  memset(&stOld, 0, sizeof(stOld));
+  if ((0 == sigaction(SIGPIPE, NULL, &stOld)) && (SIG_DFL == stOld.sa_handler))
+  {
+    memset(&stAct, 0, sizeof(stAct));
+    stAct.sa_handler = SIG_IGN;
+    (void)sigaction(SIGPIPE, &stAct, NULL);
+  }
+  return;
+}
+#endif
+
+static void dm__posix_ensure_nosigpipe(dm_in int iFd)
+{
+#if defined(F_SETNOSIGPIPE)
+  if (iFd >= 0)
+  {
+    (void)fcntl(iFd, F_SETNOSIGPIPE, 1);
+  }
+#else
+  (void)iFd;
+  dm_once(&g_stPosixSigpipeOnce, dm__posix_ignore_sigpipe_once);
+#endif
+  return;
+}
+
+static bool_t dm__posix_is_exec_file(dm_in const char *pcPath)
+{
+  struct stat stSb;
+
+  if (0 != stat(pcPath, &stSb))
+  {
+    return DM_FALSE;
+  }
+  if (!S_ISREG(stSb.st_mode))
+  {
+    return DM_FALSE;
+  }
+  return (0 == access(pcPath, X_OK)) ? DM_TRUE : DM_FALSE;
+}
+
+static int dm__posix_resolve_path(dm_in const char *pcExe, dm_in bool_t bSearchPath,
+                                  dm_out char **ppcOwnedOut, dm_out const char **ppcExecOut)
+{
+  const char *pcPath = NULL;
+  const char *pcCur = NULL;
+  size_t uExeLen = 0u;
+
+  *ppcOwnedOut = NULL;
+  *ppcExecOut = pcExe;
+  if ((DM_FALSE == bSearchPath) || (NULL != strchr(pcExe, '/')))
+  {
+    return DM_OK;
+  }
+
+  pcPath = getenv("PATH");
+  if (NULL == pcPath)
+  {
+    pcPath = "/usr/bin:/bin";
+  }
+  if ('\0' == pcPath[0])
+  {
+    return DM_NOT_FOUND;
+  }
+
+  uExeLen = strlen(pcExe);
+  pcCur = pcPath;
+  while ('\0' != *pcCur)
+  {
+    const char *pcEnd = pcCur;
+    char cLast = '\0';
+    size_t uDirLen = 0u;
+
+    while (('\0' != *pcEnd) && (':' != *pcEnd))
+    {
+      cLast = *pcEnd;
+      pcEnd++;
+    }
+    uDirLen = (size_t)(pcEnd - pcCur);
+    if (uDirLen > 0u)
+    {
+      size_t uSlash = ('/' == cLast) ? 0u : 1u;
+      if ((uDirLen <= (SIZE_MAX - uSlash - 1u)) &&
+          ((uDirLen + uSlash + 1u) <= (SIZE_MAX - uExeLen)))
+      {
+        size_t uNeed = uDirLen + uSlash + uExeLen + 1u;
+        char *pcCand = (char *)dm_malloc_tag(uNeed, DM_MEM_TAG_PROC_EXT);
+        if (NULL == pcCand)
+        {
+          return DM_ALLOC;
+        }
+        memcpy(pcCand, pcCur, uDirLen);
+        if (1u == uSlash)
+        {
+          pcCand[uDirLen] = '/';
+        }
+        memcpy(pcCand + uDirLen + uSlash, pcExe, uExeLen);
+        pcCand[uDirLen + uSlash + uExeLen] = '\0';
+        if (DM_TRUE == dm__posix_is_exec_file(pcCand))
+        {
+          *ppcOwnedOut = pcCand;
+          *ppcExecOut = pcCand;
+          return DM_OK;
+        }
+        dm_free_tag(pcCand);
+      }
+    }
+    if ('\0' == *pcEnd)
+    {
+      break;
+    }
+    pcCur = pcEnd + 1;
+  }
+  return DM_NOT_FOUND;
+}
 
 static uint64 dm__posix_now_ms(void)
 {
@@ -336,9 +492,59 @@ typedef struct dm__posix_spawn_fds
 {
   int iInRead;
   int iOutWrite;
+  int iStderrWrite;
   int iErrWrite;
   bool_t bMergeStderr;
 } dm__posix_spawn_fds_st;
+
+typedef struct dm__posix_fork_res
+{
+  int aiInPipe[2];
+  int aiOutPipe[2];
+  int aiStderrPipe[2];
+  int aiErrPipe[2];
+  dm__posix_env_st stEnv;
+  char **ppcArgv;
+  char *pcOwnedExe;
+} dm__posix_fork_res_st;
+
+static void dm__posix_fork_res_init(dm_out dm__posix_fork_res_st *pstRes)
+{
+  memset(pstRes, 0, sizeof(*pstRes));
+  pstRes->aiInPipe[0] = -1;
+  pstRes->aiInPipe[1] = -1;
+  pstRes->aiOutPipe[0] = -1;
+  pstRes->aiOutPipe[1] = -1;
+  pstRes->aiStderrPipe[0] = -1;
+  pstRes->aiStderrPipe[1] = -1;
+  pstRes->aiErrPipe[0] = -1;
+  pstRes->aiErrPipe[1] = -1;
+  return;
+}
+
+static void dm__posix_fork_res_free(dm_io dm__posix_fork_res_st *pstRes)
+{
+  dm__posix_close_fd(&pstRes->aiInPipe[0]);
+  dm__posix_close_fd(&pstRes->aiInPipe[1]);
+  dm__posix_close_fd(&pstRes->aiOutPipe[0]);
+  dm__posix_close_fd(&pstRes->aiOutPipe[1]);
+  dm__posix_close_fd(&pstRes->aiStderrPipe[0]);
+  dm__posix_close_fd(&pstRes->aiStderrPipe[1]);
+  dm__posix_close_fd(&pstRes->aiErrPipe[0]);
+  dm__posix_close_fd(&pstRes->aiErrPipe[1]);
+  dm__posix_free_env(&pstRes->stEnv);
+  if (NULL != pstRes->ppcArgv)
+  {
+    dm_free_tag((void *)pstRes->ppcArgv);
+    pstRes->ppcArgv = NULL;
+  }
+  if (NULL != pstRes->pcOwnedExe)
+  {
+    dm_free_tag(pstRes->pcOwnedExe);
+    pstRes->pcOwnedExe = NULL;
+  }
+  return;
+}
 
 static void dm__posix_bind_std_fd(dm_in int iSrcFd, dm_in int iTargetFd, dm_in int iNullFlags)
 {
@@ -363,8 +569,8 @@ static void dm__posix_bind_std_fd(dm_in int iSrcFd, dm_in int iTargetFd, dm_in i
   return;
 }
 
-static void dm__posix_child_exec(dm_in const dm_proc_opt_st *pstOpt, dm_in char *const *ppcArgv,
-                                 dm_in char *const *ppcEnv,
+static void dm__posix_child_exec(dm_in const char *pcExecPath, dm_in const char *pcCwd,
+                                 dm_in char *const *ppcArgv, dm_in char *const *ppcEnv,
                                  dm_in const dm__posix_spawn_fds_st *pstFds)
 {
   dm__posix_spawn_fds_st stLocal = *pstFds;
@@ -378,18 +584,25 @@ static void dm__posix_child_exec(dm_in const dm_proc_opt_st *pstOpt, dm_in char 
   /* 重定向 0/1/2 前先把所有 <= 2 的源描述符迁至 >= 3，避免互相覆盖及 dup2(x,x) 残留 CLOEXEC */
   dm__posix_lift_fd(&stLocal.iInRead);
   dm__posix_lift_fd(&stLocal.iOutWrite);
+  dm__posix_lift_fd(&stLocal.iStderrWrite);
   dm__posix_lift_fd(&stLocal.iErrWrite);
 
   dm__posix_bind_std_fd(stLocal.iInRead, STDIN_FILENO, O_RDWR);
   dm__posix_bind_std_fd(stLocal.iOutWrite, STDOUT_FILENO, O_WRONLY);
-  dm__posix_bind_std_fd((DM_TRUE == stLocal.bMergeStderr) ? stLocal.iOutWrite : -1, STDERR_FILENO,
-                        O_WRONLY);
+  if (DM_TRUE == stLocal.bMergeStderr)
+  {
+    dm__posix_bind_std_fd(stLocal.iOutWrite, STDERR_FILENO, O_WRONLY);
+  }
+  else
+  {
+    dm__posix_bind_std_fd(stLocal.iStderrWrite, STDERR_FILENO, O_WRONLY);
+  }
 
   dm__posix_close_extra_fds(stLocal.iErrWrite);
 
-  if ((NULL != pstOpt->pcCwd) && ('\0' != pstOpt->pcCwd[0]))
+  if ((NULL != pcCwd) && ('\0' != pcCwd[0]))
   {
-    if (0 != chdir(pstOpt->pcCwd))
+    if (0 != chdir(pcCwd))
     {
       iErr = errno;
       if (write(stLocal.iErrWrite, &iErr, sizeof(iErr)) < 0)
@@ -400,7 +613,7 @@ static void dm__posix_child_exec(dm_in const dm_proc_opt_st *pstOpt, dm_in char 
     }
   }
 
-  (void)execve(pstOpt->pcExe, ppcArgv, ppcEnv);
+  (void)execve(pcExecPath, ppcArgv, ppcEnv);
   iErr = errno;
   if (write(stLocal.iErrWrite, &iErr, sizeof(iErr)) < 0)
   {
@@ -409,110 +622,153 @@ static void dm__posix_child_exec(dm_in const dm_proc_opt_st *pstOpt, dm_in char 
   _exit(127);
 }
 
-static int dm__posix_fork_common(dm_in const dm_proc_opt_st *pstOpt, dm_in bool_t bWithStdin,
-                                 dm_out pid_t *ptPidOut, dm_out int *piInWriteOut,
-                                 dm_out int *piOutReadOut)
+static int dm__posix_setup_fork_pipes(dm_in const dm__posix_spawn_cfg_st *pstCfg,
+                                      dm_io dm__posix_fork_res_st *pstRes)
 {
-  int aiInPipe[2] = {-1, -1};
-  int aiOutPipe[2] = {-1, -1};
-  int aiErrPipe[2] = {-1, -1};
-  dm__posix_env_st stEnv;
-  char **ppcArgv = NULL;
+  if ((DM_TRUE == pstCfg->bWithStdin) && (DM_OK != dm__posix_pipe_cloexec(pstRes->aiInPipe)))
+  {
+    return DM_IO;
+  }
+  if ((DM_OK != dm__posix_pipe_cloexec(pstRes->aiOutPipe)) ||
+      (DM_OK != dm__posix_pipe_cloexec(pstRes->aiErrPipe)))
+  {
+    return DM_IO;
+  }
+  if ((DM_FALSE == pstCfg->pstOpt->bMergeStderr) && (DM_TRUE == pstCfg->bCaptureStderr))
+  {
+    if (DM_OK != dm__posix_pipe_cloexec(pstRes->aiStderrPipe))
+    {
+      return DM_IO;
+    }
+  }
+  return DM_OK;
+}
+
+static int dm__posix_fork_common(dm_in const dm__posix_spawn_cfg_st *pstCfg,
+                                 dm_out dm__posix_spawn_out_st *pstOut)
+{
+  static char *s_apcEmptyEnv[1] = {NULL};
+  const dm_proc_opt_st *pstOpt = pstCfg->pstOpt;
+  dm__posix_fork_res_st stRes;
+  const char *pcExecPath = NULL;
+  char *const *ppcChildEnv = NULL;
+  bool_t bUseInheritEnv = DM_FALSE;
   pid_t tPid = -1;
   int iRc = DM_FAILD;
 
-  memset(&stEnv, 0, sizeof(stEnv));
-  *ptPidOut = -1;
-  if (NULL != piInWriteOut)
-  {
-    *piInWriteOut = -1;
-  }
-  *piOutReadOut = -1;
+  dm__posix_fork_res_init(&stRes);
+  pstOut->tPid = -1;
+  pstOut->iInFd = -1;
+  pstOut->iOutFd = -1;
+  pstOut->iErrFd = -1;
 
-  ppcArgv = dm__posix_build_argv(pstOpt->pcExe, pstOpt->ppcArgs);
-  if (NULL == ppcArgv)
-  {
-    return DM_ALLOC;
-  }
-  iRc = dm__posix_build_env(pstOpt->ppcEnv, DM_FALSE, DM_MEM_TAG_PROC_EXT, &stEnv);
+  iRc = dm__posix_resolve_path(pstOpt->pcExe, pstCfg->bSearchPath, &stRes.pcOwnedExe, &pcExecPath);
   if (DM_OK != iRc)
   {
-    goto cleanup;
+    return iRc;
   }
-  if ((DM_TRUE == bWithStdin) && (DM_OK != dm__posix_pipe_cloexec(aiInPipe)))
+  stRes.ppcArgv = dm__posix_build_argv(pcExecPath, pstOpt->ppcArgs);
+  if (NULL == stRes.ppcArgv)
   {
-    iRc = DM_IO;
-    goto cleanup;
+    dm__posix_fork_res_free(&stRes);
+    return DM_ALLOC;
   }
-  if ((DM_OK != dm__posix_pipe_cloexec(aiOutPipe)) || (DM_OK != dm__posix_pipe_cloexec(aiErrPipe)))
+
+  bUseInheritEnv =
+      ((DM_TRUE == pstCfg->bInheritEnv) && (NULL == pstOpt->ppcEnv)) ? DM_TRUE : DM_FALSE;
+  if (DM_TRUE == bUseInheritEnv)
   {
-    iRc = DM_IO;
-    goto cleanup;
+    char **ppcHost = dm__posix_host_environ();
+    ppcChildEnv = (NULL != ppcHost) ? ppcHost : s_apcEmptyEnv;
+  }
+  else
+  {
+    iRc = dm__posix_build_env(pstOpt->ppcEnv, DM_FALSE, DM_MEM_TAG_PROC_EXT, &stRes.stEnv);
+    if (DM_OK != iRc)
+    {
+      dm__posix_fork_res_free(&stRes);
+      return iRc;
+    }
+    ppcChildEnv = stRes.stEnv.ppcEnv;
+  }
+
+  iRc = dm__posix_setup_fork_pipes(pstCfg, &stRes);
+  if (DM_OK != iRc)
+  {
+    dm__posix_fork_res_free(&stRes);
+    return iRc;
   }
 
   tPid = fork();
   if (tPid < 0)
   {
-    iRc = DM_IO;
-    goto cleanup;
+    dm__posix_fork_res_free(&stRes);
+    return DM_IO;
   }
   if (0 == tPid)
   {
     dm__posix_spawn_fds_st stFds;
-    stFds.iInRead = aiInPipe[0];
-    stFds.iOutWrite = aiOutPipe[1];
-    stFds.iErrWrite = aiErrPipe[1];
+    stFds.iInRead = stRes.aiInPipe[0];
+    stFds.iOutWrite = stRes.aiOutPipe[1];
+    stFds.iStderrWrite = stRes.aiStderrPipe[1];
+    stFds.iErrWrite = stRes.aiErrPipe[1];
     stFds.bMergeStderr = pstOpt->bMergeStderr;
-    dm__posix_child_exec(pstOpt, ppcArgv, stEnv.ppcEnv, &stFds);
+    dm__posix_child_exec(pcExecPath, pstOpt->pcCwd, stRes.ppcArgv, ppcChildEnv, &stFds);
   }
 
-  dm__posix_close_fd(&aiInPipe[0]);
-  dm__posix_close_fd(&aiOutPipe[1]);
-  dm__posix_close_fd(&aiErrPipe[1]);
+  dm__posix_close_fd(&stRes.aiInPipe[0]);
+  dm__posix_close_fd(&stRes.aiOutPipe[1]);
+  dm__posix_close_fd(&stRes.aiStderrPipe[1]);
+  dm__posix_close_fd(&stRes.aiErrPipe[1]);
 
-  iRc = dm__posix_read_errpipe(aiErrPipe[0]);
-  dm__posix_close_fd(&aiErrPipe[0]);
+  iRc = dm__posix_read_errpipe(stRes.aiErrPipe[0]);
+  dm__posix_close_fd(&stRes.aiErrPipe[0]);
   if (DM_OK != iRc)
   {
     dm__posix_wait_blocking(tPid, NULL, NULL);
-    goto cleanup;
+    dm__posix_fork_res_free(&stRes);
+    return iRc;
   }
 
-  if ((DM_OK != dm__posix_set_nonblock(aiOutPipe[0])) ||
-      ((DM_TRUE == bWithStdin) && (DM_OK != dm__posix_set_nonblock(aiInPipe[1]))))
+  if ((DM_OK != dm__posix_set_nonblock(stRes.aiOutPipe[0])) ||
+      ((DM_TRUE == pstCfg->bWithStdin) && (DM_OK != dm__posix_set_nonblock(stRes.aiInPipe[1]))) ||
+      ((stRes.aiStderrPipe[0] >= 0) && (DM_OK != dm__posix_set_nonblock(stRes.aiStderrPipe[0]))))
   {
     (void)dm__plat_proc_kill_tree((int)tPid);
     dm__posix_wait_blocking(tPid, NULL, NULL);
-    iRc = DM_IO;
-    goto cleanup;
+    dm__posix_fork_res_free(&stRes);
+    return DM_IO;
+  }
+  if (DM_TRUE == pstCfg->bWithStdin)
+  {
+    dm__posix_ensure_nosigpipe(stRes.aiInPipe[1]);
   }
 
-  *ptPidOut = tPid;
-  *piOutReadOut = aiOutPipe[0];
-  aiOutPipe[0] = -1;
-  if (NULL != piInWriteOut)
-  {
-    *piInWriteOut = aiInPipe[1];
-    aiInPipe[1] = -1;
-  }
-  iRc = DM_OK;
-
-cleanup:
-  dm__posix_close_fd(&aiInPipe[0]);
-  dm__posix_close_fd(&aiInPipe[1]);
-  dm__posix_close_fd(&aiOutPipe[0]);
-  dm__posix_close_fd(&aiOutPipe[1]);
-  dm__posix_close_fd(&aiErrPipe[0]);
-  dm__posix_close_fd(&aiErrPipe[1]);
-  dm__posix_free_env(&stEnv);
-  if (NULL != ppcArgv)
-  {
-    dm_free_tag((void *)ppcArgv);
-  }
-  return iRc;
+  pstOut->tPid = tPid;
+  pstOut->iOutFd = stRes.aiOutPipe[0];
+  pstOut->iInFd = stRes.aiInPipe[1];
+  pstOut->iErrFd = stRes.aiStderrPipe[0];
+  stRes.aiOutPipe[0] = -1;
+  stRes.aiInPipe[1] = -1;
+  stRes.aiStderrPipe[0] = -1;
+  dm__posix_fork_res_free(&stRes);
+  return DM_OK;
 }
 
 /* ============================ 短命令隔离执行 ============================ */
+
+static size_t dm__posix_calc_save_cap(dm_in const char *pcBuf, dm_in size_t uCap,
+                                      dm_in uint32 u32MaxOutBytes, dm_in bool_t bReserveNul)
+{
+  size_t uUsable = 0u;
+
+  if ((NULL == pcBuf) || (0u == uCap))
+  {
+    return 0u;
+  }
+  uUsable = (DM_TRUE == bReserveNul) ? (uCap - 1u) : uCap;
+  return (uUsable < (size_t)u32MaxOutBytes) ? uUsable : (size_t)u32MaxOutBytes;
+}
 
 static bool_t dm__posix_drain_fd(dm_in int iFd, dm_io dm__posix_drain_ctx_st *pstCtx,
                                  dm_out bool_t *pbGotBytes)
@@ -520,6 +776,10 @@ static bool_t dm__posix_drain_fd(dm_in int iFd, dm_io dm__posix_drain_ctx_st *ps
   uint8 au8Chunk[DM_PROC_READ_CHUNK_BYTES];
 
   *pbGotBytes = DM_FALSE;
+  if (iFd < 0)
+  {
+    return DM_TRUE;
+  }
   for (;;)
   {
     ssize_t lN = read(iFd, au8Chunk, sizeof(au8Chunk));
@@ -527,7 +787,11 @@ static bool_t dm__posix_drain_fd(dm_in int iFd, dm_io dm__posix_drain_ctx_st *ps
     {
       size_t uRead = (size_t)lN;
       *pbGotBytes = DM_TRUE;
-      if ((NULL != pstCtx->pcOut) && (pstCtx->uOutLen < pstCtx->uSaveCap))
+      if (NULL == pstCtx->pcOut)
+      {
+        continue;
+      }
+      if (pstCtx->uOutLen < pstCtx->uSaveCap)
       {
         size_t uAvail = pstCtx->uSaveCap - pstCtx->uOutLen;
         size_t uCopy = (uRead < uAvail) ? uRead : uAvail;
@@ -558,6 +822,42 @@ static bool_t dm__posix_drain_fd(dm_in int iFd, dm_io dm__posix_drain_ctx_st *ps
     }
     return DM_TRUE;
   }
+}
+
+static void dm__posix_stdin_step(dm_io dm__posix_io_loop_st *pstLoop)
+{
+  size_t uBudget = DM__POSIX_STDIN_CHUNK_BYTES;
+
+  while ((pstLoop->iInFd >= 0) && (NULL != pstLoop->pu8Stdin) &&
+         (pstLoop->uStdinOff < pstLoop->uStdinLen) && (uBudget > 0u))
+  {
+    size_t uRem = pstLoop->uStdinLen - pstLoop->uStdinOff;
+    size_t uStep = (uRem < uBudget) ? uRem : uBudget;
+    ssize_t lWrote = 0;
+
+    do
+    {
+      lWrote = write(pstLoop->iInFd, pstLoop->pu8Stdin + pstLoop->uStdinOff, uStep);
+    } while ((lWrote < 0) && (EINTR == errno));
+
+    if (lWrote > 0)
+    {
+      pstLoop->uStdinOff += (size_t)lWrote;
+      uBudget -= (size_t)lWrote;
+      if (pstLoop->uStdinOff >= pstLoop->uStdinLen)
+      {
+        dm__posix_close_fd(&pstLoop->iInFd);
+      }
+      continue;
+    }
+    if ((lWrote < 0) && ((EAGAIN == errno) || (EWOULDBLOCK == errno)))
+    {
+      break;
+    }
+    dm__posix_close_fd(&pstLoop->iInFd);
+    break;
+  }
+  return;
 }
 
 static int dm__posix_calc_poll_ms(dm_in uint64 u64Now, dm_in uint64 u64StartMs,
@@ -598,125 +898,248 @@ static void dm__posix_kill_and_reap(dm_in pid_t tPid, dm_out int *piExitCode)
   return;
 }
 
-int dm__plat_proc_run_isolated(dm_in const dm_proc_opt_st *pstOpt, dm_out char *pcOut,
-                               dm_in size_t uCap, dm_out size_t *puOutLen,
-                               dm_out dm_proc_res_st *pstRes)
+static bool_t dm__posix_poll_io_step(dm_io dm__posix_io_loop_st *pstLoop, dm_in int iPollMs,
+                                     dm_out bool_t *pbGotAnyOut)
 {
-  pid_t tPid = -1;
-  int iOutFd = -1;
-  int iRc = DM_FAILD;
-  int iRetRc = DM_OK;
+  struct pollfd astPfds[3];
+  nfds_t uNfds = 0u;
+  int iInIdx = -1;
+  bool_t bGotOut = DM_FALSE;
+  bool_t bGotErr = DM_FALSE;
+
+  *pbGotAnyOut = DM_FALSE;
+  if ((pstLoop->iOutFd >= 0) && (DM_FALSE == pstLoop->bOutEof))
+  {
+    astPfds[uNfds].fd = pstLoop->iOutFd;
+    astPfds[uNfds].events = POLLIN | POLLHUP;
+    astPfds[uNfds].revents = 0;
+    uNfds++;
+  }
+  if ((pstLoop->iErrFd >= 0) && (DM_FALSE == pstLoop->bErrEof))
+  {
+    astPfds[uNfds].fd = pstLoop->iErrFd;
+    astPfds[uNfds].events = POLLIN | POLLHUP;
+    astPfds[uNfds].revents = 0;
+    uNfds++;
+  }
+  if (pstLoop->iInFd >= 0)
+  {
+    iInIdx = (int)uNfds;
+    astPfds[uNfds].fd = pstLoop->iInFd;
+    astPfds[uNfds].events = POLLOUT;
+    astPfds[uNfds].revents = 0;
+    uNfds++;
+  }
+
+  if (iPollMs > 0)
+  {
+    int iPr = poll((uNfds > 0u) ? astPfds : NULL, uNfds, iPollMs);
+    if ((iPr < 0) && (EINTR == errno))
+    {
+      return DM_FALSE;
+    }
+  }
+
+  if (iInIdx >= 0)
+  {
+    uint32 u32Rev = (uint32)(uint16)astPfds[iInIdx].revents;
+    uint32 u32ErrMask = (uint32)POLLERR | (uint32)POLLHUP | (uint32)POLLNVAL;
+
+    if (0u != (u32Rev & u32ErrMask))
+    {
+      dm__posix_close_fd(&pstLoop->iInFd);
+    }
+    else if (0u != (u32Rev & (uint32)POLLOUT))
+    {
+      dm__posix_stdin_step(pstLoop);
+    }
+  }
+  if ((pstLoop->iOutFd >= 0) && (DM_FALSE == pstLoop->bOutEof))
+  {
+    pstLoop->bOutEof = dm__posix_drain_fd(pstLoop->iOutFd, &pstLoop->stOut, &bGotOut);
+  }
+  if ((pstLoop->iErrFd >= 0) && (DM_FALSE == pstLoop->bErrEof))
+  {
+    pstLoop->bErrEof = dm__posix_drain_fd(pstLoop->iErrFd, &pstLoop->stErr, &bGotErr);
+  }
+  *pbGotAnyOut = ((DM_TRUE == bGotOut) || (DM_TRUE == bGotErr)) ? DM_TRUE : DM_FALSE;
+  return DM_TRUE;
+}
+
+static bool_t dm__posix_try_reap_child(dm_in pid_t tPid, dm_io dm__posix_io_loop_st *pstLoop,
+                                       dm_io dm_proc_res_st *pstRes)
+{
+  siginfo_t stSi;
+  bool_t bGotOut = DM_FALSE;
+  bool_t bGotErr = DM_FALSE;
+
+  memset(&stSi, 0, sizeof(stSi));
+  if ((0 != waitid(P_PID, (id_t)tPid, &stSi, WEXITED | WNOHANG | WNOWAIT)) || (stSi.si_pid != tPid))
+  {
+    return DM_FALSE;
+  }
+
+  /* 此时用 WNOWAIT 锁住根进程 PID 未回收，确保清场孙进程时绝不会发生 PID 复用误杀 */
+  dm__posix_close_fd(&pstLoop->iInFd);
+  if ((pstLoop->iOutFd >= 0) && (DM_FALSE == pstLoop->bOutEof))
+  {
+    pstLoop->bOutEof = dm__posix_drain_fd(pstLoop->iOutFd, &pstLoop->stOut, &bGotOut);
+  }
+  if ((pstLoop->iErrFd >= 0) && (DM_FALSE == pstLoop->bErrEof))
+  {
+    pstLoop->bErrEof = dm__posix_drain_fd(pstLoop->iErrFd, &pstLoop->stErr, &bGotErr);
+  }
+  if (((DM_FALSE == pstLoop->bOutEof) || (DM_FALSE == pstLoop->bErrEof)) && (tPid > 1))
+  {
+    (void)kill(-tPid, SIGKILL);
+    pstRes->bGrandchildReaped = DM_TRUE;
+  }
+  dm__posix_wait_blocking(tPid, &pstRes->iExitCode, NULL);
+  if (DM_TRUE == pstRes->bGrandchildReaped)
+  {
+    dm__posix_wait_pgid_gone(tPid);
+  }
+  return DM_TRUE;
+}
+
+static void dm__posix_finalize_io(dm_io dm_proc_io_st *pstIo,
+                                  dm_in const dm__posix_io_loop_st *pstLoop,
+                                  dm_io dm_proc_res_st *pstRes)
+{
+  pstRes->bTruncated =
+      ((DM_TRUE == pstLoop->stOut.bTruncated) || (DM_TRUE == pstLoop->stErr.bTruncated)) ? DM_TRUE
+                                                                                         : DM_FALSE;
+  if (NULL == pstIo)
+  {
+    return;
+  }
+  if (NULL != pstIo->puOutLen)
+  {
+    *pstIo->puOutLen = pstLoop->stOut.uOutLen;
+  }
+  if ((NULL != pstIo->pcOut) && (pstLoop->stOut.uOutLen < pstIo->uOutCap))
+  {
+    pstIo->pcOut[pstLoop->stOut.uOutLen] = '\0';
+  }
+  if (NULL != pstIo->puErrLen)
+  {
+    *pstIo->puErrLen = pstLoop->stErr.uOutLen;
+  }
+  if ((NULL != pstIo->pcErr) && (pstLoop->stErr.uOutLen < pstIo->uErrCap))
+  {
+    pstIo->pcErr[pstLoop->stErr.uOutLen] = '\0';
+  }
+  return;
+}
+
+int dm__plat_proc_run_isolated_ex(dm_in const dm_proc_run_ex_st *pstEx, dm_io dm_proc_io_st *pstIo,
+                                  dm_in bool_t bReserveNul, dm_out dm_proc_res_st *pstRes)
+{
+  const dm_proc_opt_st *pstOpt = pstEx->pstOpt;
+  dm__posix_spawn_cfg_st stCfg;
+  dm__posix_spawn_out_st stSpawn;
+  dm__posix_io_loop_st stLoop;
   uint64 u64StartMs = 0u;
   uint64 u64LastOutMs = 0u;
-  dm__posix_drain_ctx_st stDrain;
+  int iRc = DM_FAILD;
+  int iRetRc = DM_OK;
 
-  memset(&stDrain, 0, sizeof(stDrain));
-  stDrain.pcOut = pcOut;
-  stDrain.uSaveCap =
-      (uCap < (size_t)pstOpt->u32MaxOutBytes) ? uCap : (size_t)pstOpt->u32MaxOutBytes;
+  memset(&stCfg, 0, sizeof(stCfg));
+  memset(&stSpawn, 0, sizeof(stSpawn));
+  memset(&stLoop, 0, sizeof(stLoop));
 
-  iRc = dm__posix_fork_common(pstOpt, DM_FALSE, &tPid, NULL, &iOutFd);
+  stCfg.pstOpt = pstOpt;
+  stCfg.bWithStdin = ((NULL != pstEx->pvStdin) && (pstEx->uStdinLen > 0u)) ? DM_TRUE : DM_FALSE;
+  stCfg.bCaptureStderr = ((DM_FALSE == pstOpt->bMergeStderr) && (NULL != pstIo) &&
+                          (NULL != pstIo->pcErr) && (pstIo->uErrCap > 0u))
+                             ? DM_TRUE
+                             : DM_FALSE;
+  stCfg.bSearchPath = pstEx->bSearchPath;
+  stCfg.bInheritEnv = pstEx->bInheritEnv;
+
+  if (NULL != pstIo)
+  {
+    stLoop.stOut.pcOut = pstIo->pcOut;
+    stLoop.stOut.uSaveCap =
+        dm__posix_calc_save_cap(pstIo->pcOut, pstIo->uOutCap, pstOpt->u32MaxOutBytes, bReserveNul);
+    if (DM_TRUE == stCfg.bCaptureStderr)
+    {
+      stLoop.stErr.pcOut = pstIo->pcErr;
+      stLoop.stErr.uSaveCap = dm__posix_calc_save_cap(pstIo->pcErr, pstIo->uErrCap,
+                                                      pstOpt->u32MaxOutBytes, bReserveNul);
+    }
+  }
+
+  iRc = dm__posix_fork_common(&stCfg, &stSpawn);
   if (DM_OK != iRc)
   {
     return iRc;
   }
+
+  stLoop.iInFd = stSpawn.iInFd;
+  stLoop.iOutFd = stSpawn.iOutFd;
+  stLoop.iErrFd = stSpawn.iErrFd;
+  stLoop.pu8Stdin = (const uint8 *)pstEx->pvStdin;
+  stLoop.uStdinLen = pstEx->uStdinLen;
+  stLoop.bOutEof = (stLoop.iOutFd < 0) ? DM_TRUE : DM_FALSE;
+  stLoop.bErrEof = (stLoop.iErrFd < 0) ? DM_TRUE : DM_FALSE;
 
   u64StartMs = dm__posix_now_ms();
   u64LastOutMs = u64StartMs;
 
   for (;;)
   {
-    struct pollfd stPfd;
     uint64 u64Now = dm__posix_now_ms();
     int iPollMs = dm__posix_calc_poll_ms(u64Now, u64StartMs, u64LastOutMs, pstOpt->u32TimeoutMs,
                                          pstOpt->u32SilenceMs);
-    bool_t bGot = DM_FALSE;
-    bool_t bEof = DM_FALSE;
+    bool_t bGotAny = DM_FALSE;
 
     if (DM_TRUE == dm_proc_cancel_is_set(pstOpt->pstCancel))
     {
-      dm__posix_kill_and_reap(tPid, &pstRes->iExitCode);
+      dm__posix_kill_and_reap(stSpawn.tPid, &pstRes->iExitCode);
       pstRes->bCancelled = DM_TRUE;
       iRetRc = DM_CANCELLED;
       break;
     }
-
-    stPfd.fd = iOutFd;
-    stPfd.events = POLLIN | POLLHUP;
-    stPfd.revents = 0;
-    if (iPollMs > 0)
+    if (DM_FALSE == dm__posix_poll_io_step(&stLoop, iPollMs, &bGotAny))
     {
-      int iPr = poll(&stPfd, 1u, iPollMs);
-      if ((iPr < 0) && (EINTR == errno))
-      {
-        continue;
-      }
+      continue;
     }
-
-    bEof = dm__posix_drain_fd(iOutFd, &stDrain, &bGot);
-    if (DM_TRUE == bGot)
+    if (DM_TRUE == bGotAny)
     {
       u64LastOutMs = dm__posix_now_ms();
     }
-
     if (DM_TRUE == dm_proc_cancel_is_set(pstOpt->pstCancel))
     {
-      dm__posix_kill_and_reap(tPid, &pstRes->iExitCode);
+      dm__posix_kill_and_reap(stSpawn.tPid, &pstRes->iExitCode);
       pstRes->bCancelled = DM_TRUE;
       iRetRc = DM_CANCELLED;
       break;
     }
-
+    if (DM_TRUE == dm__posix_try_reap_child(stSpawn.tPid, &stLoop, pstRes))
     {
-      siginfo_t stSi;
-      memset(&stSi, 0, sizeof(stSi));
-      if ((0 == waitid(P_PID, (id_t)tPid, &stSi, WEXITED | WNOHANG | WNOWAIT)) &&
-          (stSi.si_pid == tPid))
-      {
-        /* 此时用 WNOWAIT 锁住根进程 PID 未回收，确保清场孙进程时绝不会发生 PID 复用误杀 */
-        if (DM_FALSE == bEof)
-        {
-          bEof = dm__posix_drain_fd(iOutFd, &stDrain, &bGot);
-        }
-        if ((DM_FALSE == bEof) && (tPid > 1))
-        {
-          (void)kill(-tPid, SIGKILL);
-          pstRes->bGrandchildReaped = DM_TRUE;
-        }
-        dm__posix_wait_blocking(tPid, &pstRes->iExitCode, NULL);
-        if (DM_TRUE == pstRes->bGrandchildReaped)
-        {
-          dm__posix_wait_pgid_gone(tPid);
-        }
-        break;
-      }
+      break;
     }
 
     u64Now = dm__posix_now_ms();
     if ((pstOpt->u32SilenceMs > 0u) && ((u64Now - u64LastOutMs) >= (uint64)pstOpt->u32SilenceMs))
     {
-      dm__posix_kill_and_reap(tPid, &pstRes->iExitCode);
+      dm__posix_kill_and_reap(stSpawn.tPid, &pstRes->iExitCode);
       pstRes->bSilenceKilled = DM_TRUE;
       break;
     }
     if ((u64Now - u64StartMs) >= (uint64)pstOpt->u32TimeoutMs)
     {
-      dm__posix_kill_and_reap(tPid, &pstRes->iExitCode);
+      dm__posix_kill_and_reap(stSpawn.tPid, &pstRes->iExitCode);
       pstRes->bTimedOut = DM_TRUE;
       break;
     }
   }
 
-  dm__posix_close_fd(&iOutFd);
-  pstRes->bTruncated = stDrain.bTruncated;
-  if (NULL != puOutLen)
-  {
-    *puOutLen = stDrain.uOutLen;
-  }
-  if ((NULL != pcOut) && (stDrain.uOutLen < uCap))
-  {
-    pcOut[stDrain.uOutLen] = '\0';
-  }
+  dm__posix_close_fd(&stLoop.iInFd);
+  dm__posix_close_fd(&stLoop.iOutFd);
+  dm__posix_close_fd(&stLoop.iErrFd);
+  dm__posix_finalize_io(pstIo, &stLoop, pstRes);
   return iRetRc;
 }
 
@@ -726,9 +1149,8 @@ int dm__plat_proc_spawn(dm_in const dm_proc_opt_st *pstOpt, dm_out void **ppvHan
                         dm_out int *piPidOut)
 {
   dm__posix_proc_st *pstH = NULL;
-  pid_t tPid = -1;
-  int iInFd = -1;
-  int iOutFd = -1;
+  dm__posix_spawn_cfg_st stCfg;
+  dm__posix_spawn_out_st stSpawn;
   int iRc = DM_FAILD;
 
   pstH = (dm__posix_proc_st *)dm_calloc_tag(1u, sizeof(dm__posix_proc_st), DM_MEM_TAG_PROC_EXT);
@@ -737,21 +1159,25 @@ int dm__plat_proc_spawn(dm_in const dm_proc_opt_st *pstOpt, dm_out void **ppvHan
     return DM_ALLOC;
   }
 
-  iRc = dm__posix_fork_common(pstOpt, DM_TRUE, &tPid, &iInFd, &iOutFd);
+  memset(&stCfg, 0, sizeof(stCfg));
+  memset(&stSpawn, 0, sizeof(stSpawn));
+  stCfg.pstOpt = pstOpt;
+  stCfg.bWithStdin = DM_TRUE;
+  iRc = dm__posix_fork_common(&stCfg, &stSpawn);
   if (DM_OK != iRc)
   {
     dm_free_tag(pstH);
     return iRc;
   }
 
-  pstH->tPid = tPid;
-  pstH->iInFd = iInFd;
-  pstH->iOutFd = iOutFd;
+  pstH->tPid = stSpawn.tPid;
+  pstH->iInFd = stSpawn.iInFd;
+  pstH->iOutFd = stSpawn.iOutFd;
   pstH->bExited = DM_FALSE;
-  pstH->bPgidAlive = (tPid > 1) ? DM_TRUE : DM_FALSE;
+  pstH->bPgidAlive = (stSpawn.tPid > 1) ? DM_TRUE : DM_FALSE;
 
   *ppvHandle = pstH;
-  *piPidOut = (int)tPid;
+  *piPidOut = (int)stSpawn.tPid;
   return DM_OK;
 }
 

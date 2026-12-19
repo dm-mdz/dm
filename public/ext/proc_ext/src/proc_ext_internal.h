@@ -19,9 +19,8 @@ void dm__plat_cancel_set(dm_io dm_proc_cancel_st *pstCancel);
 void dm__plat_cancel_reset(dm_io dm_proc_cancel_st *pstCancel);
 bool_t dm__plat_cancel_is_set(dm_in const dm_proc_cancel_st *pstCancel);
 
-int dm__plat_proc_run_isolated(dm_in const dm_proc_opt_st *pstOpt, dm_out char *pcOut,
-                               dm_in size_t uCap, dm_out size_t *puOutLen,
-                               dm_out dm_proc_res_st *pstRes);
+int dm__plat_proc_run_isolated_ex(dm_in const dm_proc_run_ex_st *pstEx, dm_io dm_proc_io_st *pstIo,
+                                  dm_in bool_t bReserveNul, dm_out dm_proc_res_st *pstRes);
 int dm__plat_proc_spawn(dm_in const dm_proc_opt_st *pstOpt, dm_out void **ppvHandle,
                         dm_out int *piPidOut);
 int dm__plat_proc_read(dm_io void *pvHandle, dm_out uint8 *pu8Buf, dm_in uint32 u32Cap,

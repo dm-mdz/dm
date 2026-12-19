@@ -24,7 +24,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # VERSION 需与 core/dm/include/dm/version.h 中的 DM_VERSION_* 宏保持一致,
 # 这是 dm 库自身的版本,与内置的 libuv 版本相互独立。
 project(dm
-  VERSION 3.5.1
+  VERSION 3.5.2
   DESCRIPTION "dm - core library demo project"
   LANGUAGES C)
 
