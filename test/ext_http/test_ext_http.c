@@ -1623,6 +1623,347 @@ static void test__tc_dm_018_v353_http_fixes(void)
   TEST_CHECK(0u == test__mod_live_bytes());
 }
 
+/* ---- DM-022: RFC 7230 §6.6 5 MiB 超限 POST 413 优雅排空防 RST + 卡死客户端 1s 排空上限 ---- */
+#define TEST_DM022_CAP_BYTES (4u * 1024u * 1024u)
+#define TEST_DM022_BODY_BYTES (5u * 1024u * 1024u)
+#define TEST_DM022_CHUNK_BYTES (128u * 1024u)
+#define TEST_DM022_CHUNKS (TEST_DM022_BODY_BYTES / TEST_DM022_CHUNK_BYTES)
+#define TEST_DM022_RUNS 10u
+
+typedef struct test__dm022_pump
+{
+  dm_tcp_st stTcp;
+  dm_connect_st stConn;
+  dm_write_st stWrite;
+  const uint8 *pu8Chunk;
+  uint32 u32ChunkLen;
+  uint32 u32ChunksLeft;
+  uint8 *pu8Rx;
+  uint32 u32RxLen;
+  uint32 u32RxCap;
+  int iReadStarted;
+  int iKeepOpenAfterEof;
+  int iEofSeen;
+  int iDone;
+  int iErr;
+  uint64 u64OpenMs;
+  uint64 u64EofMs;
+  char acHdr[256];
+  uint32 u32HdrLen;
+} test__dm022_pump_st;
+
+typedef struct test__dm022_srv_obs
+{
+  dm_conn_id_t u64TargetConnID;
+  int iServerClosed;
+  int iCloseErr;
+  uint64 u64ServerCloseMs;
+} test__dm022_srv_obs_st;
+
+static uint32 g_u32Dm022Hits = 0u;
+
+static void test__dm022_http_cb(dm_in const dm_http_req_st *pstReq, dm_io void *pvUser)
+{
+  (void)pvUser;
+  g_u32Dm022Hits++;
+  (void)dm_http_reply(pstReq->u64ConnID, 200, "text/plain", "ok", 2u);
+}
+
+static void test__dm022_conn_cb(dm_in dm_link_conn_ev_et eEv, dm_in dm_conn_id_t u64ConnID,
+                                dm_in int iErr, dm_io void *pvUser)
+{
+  test__dm022_srv_obs_st *pstObs = (test__dm022_srv_obs_st *)pvUser;
+
+  if (NULL == pstObs)
+  {
+    return;
+  }
+  if ((DM_LINK_EV_OPEN == eEv) && (DM_CONN_ID_INVALID == pstObs->u64TargetConnID))
+  {
+    pstObs->u64TargetConnID = u64ConnID;
+  }
+  else if ((DM_LINK_EV_CLOSE == eEv) && (u64ConnID == pstObs->u64TargetConnID))
+  {
+    pstObs->iServerClosed = 1;
+    pstObs->iCloseErr = iErr;
+    pstObs->u64ServerCloseMs = dm_now(dm_default_loop());
+  }
+}
+
+static void test__dm022_on_close(dm_in dm_handle_st *pstHandle)
+{
+  test__dm022_pump_st *pstP = (test__dm022_pump_st *)pstHandle;
+  pstP->iDone = 1;
+}
+
+static void test__dm022_close(dm_io test__dm022_pump_st *pstP)
+{
+  if (!dm_is_closing((dm_handle_st *)&pstP->stTcp))
+  {
+    dm_close((dm_handle_st *)&pstP->stTcp, test__dm022_on_close);
+  }
+}
+
+static void test__dm022_on_read(dm_in dm_stream_st *pstStream, dm_in ssize_t iNRead,
+                                dm_in const dm_buf_st *pstBuf)
+{
+  test__dm022_pump_st *pstP = (test__dm022_pump_st *)pstStream;
+
+  if (iNRead > 0)
+  {
+    uint32 u32Add = (uint32)iNRead;
+    if ((pstP->u32RxLen + u32Add + 1u) > pstP->u32RxCap)
+    {
+      uint32 u32NewCap = (pstP->u32RxCap > 0u) ? (pstP->u32RxCap * 2u) : 1024u;
+      while (u32NewCap < (pstP->u32RxLen + u32Add + 1u))
+      {
+        u32NewCap *= 2u;
+      }
+      pstP->pu8Rx = (uint8 *)dm_realloc(pstP->pu8Rx, (size_t)u32NewCap);
+      pstP->u32RxCap = u32NewCap;
+    }
+    memcpy(pstP->pu8Rx + pstP->u32RxLen, pstBuf->base, (size_t)u32Add);
+    pstP->u32RxLen += u32Add;
+    pstP->pu8Rx[pstP->u32RxLen] = '\0';
+  }
+  else if (iNRead < 0)
+  {
+    pstP->iErr = (int)iNRead;
+    pstP->iEofSeen = 1;
+    pstP->u64EofMs = dm_now(dm_default_loop());
+    if (0 != pstP->iKeepOpenAfterEof)
+    {
+      (void)dm_read_stop((dm_stream_st *)&pstP->stTcp);
+    }
+    else
+    {
+      test__dm022_close(pstP);
+    }
+  }
+  if (NULL != pstBuf->base)
+  {
+    dm_free(pstBuf->base);
+  }
+}
+
+static void test__dm022_start_read(dm_io test__dm022_pump_st *pstP)
+{
+  if ((0 == pstP->iReadStarted) && (!dm_is_closing((dm_handle_st *)&pstP->stTcp)))
+  {
+    int iRc = dm_read_start((dm_stream_st *)&pstP->stTcp, test__cli_on_alloc, test__dm022_on_read);
+    pstP->iReadStarted = 1;
+    if (DM_SUCCESS != iRc)
+    {
+      pstP->iErr = iRc;
+      test__dm022_close(pstP);
+    }
+  }
+}
+
+static void test__dm022_on_write(dm_in dm_write_st *pstReq, dm_in int iStatus)
+{
+  test__dm022_pump_st *pstP = (test__dm022_pump_st *)pstReq->data;
+
+  if (NULL == pstP)
+  {
+    return;
+  }
+  if ((DM_SUCCESS == iStatus) && (pstP->u32ChunksLeft > 0u) &&
+      (!dm_is_closing((dm_handle_st *)&pstP->stTcp)))
+  {
+    dm_buf_st stBuf = dm_buf_init((char *)pstP->pu8Chunk, pstP->u32ChunkLen);
+    pstP->u32ChunksLeft--;
+    memset(&pstP->stWrite, 0, sizeof(pstP->stWrite));
+    pstP->stWrite.data = pstP;
+    if (DM_SUCCESS ==
+        dm_write(&pstP->stWrite, (dm_stream_st *)&pstP->stTcp, &stBuf, 1u, test__dm022_on_write))
+    {
+      return;
+    }
+  }
+  test__dm022_start_read(pstP);
+}
+
+static void test__dm022_on_connect(dm_in dm_connect_st *pstReq, dm_in int iStatus)
+{
+  test__dm022_pump_st *pstP = (test__dm022_pump_st *)pstReq->data;
+  dm_buf_st astBufs[2];
+  uint32 u32NBufs = 1u;
+
+  if (DM_SUCCESS != iStatus)
+  {
+    pstP->iErr = iStatus;
+    test__dm022_close(pstP);
+    return;
+  }
+  pstP->u64OpenMs = dm_now(dm_default_loop());
+  astBufs[0] = dm_buf_init(pstP->acHdr, pstP->u32HdrLen);
+  if (pstP->u32ChunksLeft > 0u)
+  {
+    astBufs[1] = dm_buf_init((char *)pstP->pu8Chunk, pstP->u32ChunkLen);
+    u32NBufs = 2u;
+    pstP->u32ChunksLeft--;
+  }
+  memset(&pstP->stWrite, 0, sizeof(pstP->stWrite));
+  pstP->stWrite.data = pstP;
+  if (DM_SUCCESS != dm_write(&pstP->stWrite, (dm_stream_st *)&pstP->stTcp, astBufs, u32NBufs,
+                             test__dm022_on_write))
+  {
+    test__dm022_start_read(pstP);
+  }
+}
+
+static void test__dm022_guard_cb(dm_in dm_timer_st *pstTimer)
+{
+  int *piFired = (int *)pstTimer->data;
+  if (NULL != piFired)
+  {
+    *piFired = 1;
+  }
+}
+
+static void test__dm022_guard_close_cb(dm_in dm_handle_st *pstHandle)
+{
+  int *piClosed = (int *)pstHandle->data;
+  if (NULL != piClosed)
+  {
+    *piClosed = 1;
+  }
+}
+
+static void test__tc_dm_022_linger_drain_413(void)
+{
+  dm_http_opt_st stOpt;
+  uint8 *pu8Chunk = NULL;
+  uint16 u16Port = 0u;
+  uint32 u32Run = 0u;
+  struct sockaddr_in stAddr;
+
+  TEST_CASE("DM-022: 5MiB oversized POST->413 x10 (0 RST) & stuck-client 1s linger cap");
+  memset(&stOpt, 0, sizeof(stOpt));
+  stOpt.u32MaxBodyBytes = TEST_DM022_CAP_BYTES;
+  TEST_CHECK(DM_OK == dm_http_config_set(&stOpt));
+  TEST_CHECK(DM_OK == dm_link_init());
+  TEST_CHECK(DM_OK == dm_ext_http_register());
+  TEST_CHECK(DM_OK == dm_http_route("/dm022", test__dm022_http_cb, NULL));
+  TEST_CHECK(DM_OK == dm_link_listen(DM_LINK_PROTO_HTTP, "127.0.0.1", 0u));
+  u16Port = dm_http_last_bound_port();
+  TEST_CHECK(u16Port > 0u);
+  (void)dm_ip4_addr("127.0.0.1", (int)u16Port, &stAddr);
+
+  pu8Chunk = (uint8 *)dm_malloc(TEST_DM022_CHUNK_BYTES);
+  TEST_CHECK(NULL != pu8Chunk);
+  if (NULL != pu8Chunk)
+  {
+    memset(pu8Chunk, 'X', TEST_DM022_CHUNK_BYTES);
+    g_u32Dm022Hits = 0u;
+
+    /* 1) 连续 10 次 5 MiB 超限 POST（> 4 MiB 上限）：写完全体后再读响应，10/10 完整收 413 零 RST */
+    for (u32Run = 0u; u32Run < TEST_DM022_RUNS; u32Run++)
+    {
+      test__dm022_pump_st stPump;
+      memset(&stPump, 0, sizeof(stPump));
+      stPump.pu8Chunk = pu8Chunk;
+      stPump.u32ChunkLen = TEST_DM022_CHUNK_BYTES;
+      stPump.u32ChunksLeft = TEST_DM022_CHUNKS;
+      stPump.u32HdrLen = (uint32)snprintf(stPump.acHdr, sizeof(stPump.acHdr),
+                                          "POST /dm022/upload HTTP/1.1\r\n"
+                                          "Host: 127.0.0.1\r\n"
+                                          "Content-Length: %u\r\n\r\n",
+                                          TEST_DM022_BODY_BYTES);
+      (void)dm_tcp_init(dm_default_loop(), &stPump.stTcp);
+      stPump.stConn.data = &stPump;
+      (void)dm_tcp_connect(&stPump.stConn, &stPump.stTcp, (const struct sockaddr *)&stAddr,
+                           test__dm022_on_connect);
+      while (0 == stPump.iDone)
+      {
+        (void)dm_run(dm_default_loop(), DM_RUN_ONCE);
+      }
+      TEST_CHECK(DM_EOF == stPump.iErr);
+      TEST_CHECK((NULL != stPump.pu8Rx) &&
+                 (NULL != strstr((const char *)stPump.pu8Rx, "HTTP/1.1 413 Payload Too Large")) &&
+                 (NULL != strstr((const char *)stPump.pu8Rx, "Connection: close\r\n")) &&
+                 (NULL != strstr((const char *)stPump.pu8Rx, "\r\n\r\nPayload Too Large")));
+      if (NULL != stPump.pu8Rx)
+      {
+        dm_free(stPump.pu8Rx);
+      }
+    }
+    TEST_CHECK(0u == g_u32Dm022Hits);
+
+    /* 2) 卡死客户端排空上限：收齐 413 + FIN 后故意不关套接字，服务端约 1000ms 超时收口零泄漏 */
+    {
+      test__dm022_pump_st stPump;
+      test__dm022_srv_obs_st stObs;
+      dm_timer_st stGuard;
+      int iGuardFired = 0;
+      int iGuardClosed = 0;
+      uint64 u64LingerMs = 0u;
+
+      /* 先排干上一轮连接在服务端可能尚未回调的 close 事件 */
+      (void)dm_run(dm_default_loop(), DM_RUN_NOWAIT);
+      memset(&stPump, 0, sizeof(stPump));
+      memset(&stObs, 0, sizeof(stObs));
+      stPump.pu8Chunk = pu8Chunk;
+      stPump.u32ChunkLen = TEST_DM022_CHUNK_BYTES;
+      stPump.u32ChunksLeft = 1u;
+      stPump.iKeepOpenAfterEof = 1;
+      stPump.u32HdrLen = (uint32)snprintf(stPump.acHdr, sizeof(stPump.acHdr),
+                                          "POST /dm022/stuck HTTP/1.1\r\n"
+                                          "Host: 127.0.0.1\r\n"
+                                          "Content-Length: %u\r\n\r\n",
+                                          TEST_DM022_BODY_BYTES);
+      dm_link_conn_cb_set(test__dm022_conn_cb, &stObs);
+      (void)dm_timer_init(dm_default_loop(), &stGuard);
+      stGuard.data = &iGuardFired;
+      (void)dm_timer_start(&stGuard, test__dm022_guard_cb, 1800u, 0u);
+
+      (void)dm_tcp_init(dm_default_loop(), &stPump.stTcp);
+      stPump.stConn.data = &stPump;
+      (void)dm_tcp_connect(&stPump.stConn, &stPump.stTcp, (const struct sockaddr *)&stAddr,
+                           test__dm022_on_connect);
+      while ((0 == stObs.iServerClosed) && (0 == iGuardFired))
+      {
+        (void)dm_run(dm_default_loop(), DM_RUN_ONCE);
+      }
+      (void)dm_timer_stop(&stGuard);
+      stGuard.data = &iGuardClosed;
+      dm_close((dm_handle_st *)&stGuard, test__dm022_guard_close_cb);
+      test__dm022_close(&stPump);
+      while ((0 == stPump.iDone) || (0 == iGuardClosed))
+      {
+        (void)dm_run(dm_default_loop(), DM_RUN_ONCE);
+      }
+      dm_link_conn_cb_set(NULL, NULL);
+
+      TEST_CHECK(1 == stPump.iEofSeen);
+      TEST_CHECK(DM_EOF == stPump.iErr);
+      TEST_CHECK((NULL != stPump.pu8Rx) &&
+                 (NULL != strstr((const char *)stPump.pu8Rx, "HTTP/1.1 413 Payload Too Large")) &&
+                 (NULL != strstr((const char *)stPump.pu8Rx, "Connection: close\r\n")));
+      TEST_CHECK(1 == stObs.iServerClosed);
+      TEST_CHECK(DM_HTTP_BAD_REQ == stObs.iCloseErr);
+      TEST_CHECK(0 == iGuardFired);
+      if ((0 != stPump.iEofSeen) && (0 != stObs.iServerClosed))
+      {
+        u64LingerMs = stObs.u64ServerCloseMs - stPump.u64EofMs;
+        TEST_CHECK((u64LingerMs >= 850u) && (u64LingerMs <= 1500u));
+      }
+      if (NULL != stPump.pu8Rx)
+      {
+        dm_free(stPump.pu8Rx);
+      }
+    }
+    dm_free(pu8Chunk);
+  }
+
+  TEST_CHECK(DM_OK == dm_http_config_set(NULL));
+  dm_link_fini();
+  (void)dm_run(dm_default_loop(), DM_RUN_DEFAULT);
+  TEST_CHECK(DM_OK == dm_ext_http_reset());
+  TEST_CHECK(0u == test__mod_live_bytes());
+}
+
 int main(void)
 {
 #if !defined(_WIN32)
@@ -1637,6 +1978,7 @@ int main(void)
   test__tc_v350_stream_headers_and_bound_port();
   test__tc_dm_016_v352_http_ex();
   test__tc_dm_018_v353_http_fixes();
+  test__tc_dm_022_linger_drain_413();
 
   TEST_CHECK(0 == dm_loop_close(dm_default_loop()));
   dm_mem_dump();

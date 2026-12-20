@@ -19,7 +19,7 @@
 
 #define DM_VERSION_MAJOR 3 /* 主版本 */
 #define DM_VERSION_MINOR 5 /* 次版本 */
-#define DM_VERSION_PATCH 3 /* 修订版本 */
+#define DM_VERSION_PATCH 4 /* 修订版本 */
 
 /* 发布版设为 1;设为 0 时,版本字符串会追加 DM_VERSION_SUFFIX。 */
 #define DM_VERSION_IS_RELEASE 1

@@ -28,6 +28,7 @@
 #define DM__HTTP_MAX_HEADERS 128u
 #define DM__HTTP_REQ_HDR_VIEW_MAX (DM_HTTP_CUSTOM_HDR_MAX + 1u)
 #define DM__HTTP_TX_HIGH_WATER ((size_t)2u * 1024u * 1024u)
+#define DM__HTTP_LINGER_MS 1000u
 
 #define DM__HTTP_ST_HEAD 0u
 #define DM__HTTP_ST_BODY 1u
@@ -111,6 +112,7 @@ typedef struct dm__http_conn
   uint8 u8PeerEof;
   uint8 u8ReadStopped;
   uint8 u8ShuttingDown;
+  uint8 u8ShutdownDone;
   uint32 u32PendingWrites;
 } dm__http_conn_st;
 
@@ -130,13 +132,8 @@ typedef struct dm__http_shutdown
   int iCloseReason;
 } dm__http_shutdown_st;
 
-static dm_http_opt_st g_stHttpOpt = {
-    DM_HTTP_MAX_HEADER_BYTES,
-    DM_HTTP_DEFAULT_MAX_BODY,
-    DM_WS_DEFAULT_MAX_FRAME,
-    DM_HTTP_HEADER_TIMEOUT_MS,
-    DM_FALSE,
-};
+static dm_http_opt_st g_stHttpOpt = {DM_HTTP_MAX_HEADER_BYTES, DM_HTTP_DEFAULT_MAX_BODY,
+                                     DM_WS_DEFAULT_MAX_FRAME, DM_HTTP_HEADER_TIMEOUT_MS, DM_FALSE};
 static uint16 g_u16HttpLastBoundPort = 0u;
 static dm__http_route_ent_st g_astHttpRoutes[DM_HTTP_ROUTE_MAX];
 static dm_list_st g_stHttpConns;
@@ -153,6 +150,10 @@ static uint8 g_u8HttpSettingsInited = 0u;
 static void dm__http_timer_refresh(void);
 static void dm__http_close_conn_inner(dm_io dm__http_conn_st *pstConn, dm_in int iReason);
 static void dm__http_resume_after_async(dm_io dm__http_conn_st *pstConn);
+static void dm__http_on_alloc(dm_in dm_handle_st *pstHandle, dm_in size_t uSuggested,
+                              dm_out dm_buf_st *pstBuf);
+static void dm__http_on_read(dm_in dm_stream_st *pstStream, dm_in ssize_t iNRead,
+                             dm_in const dm_buf_st *pstBuf);
 
 /* ============================ 字符串、擦零与安全校验工具 ============================ */
 
@@ -302,18 +303,12 @@ static int dm__http_path_is_safe(dm_in const char *pcPath, dm_in size_t uLen)
   for (uI = 0u; uI < uLen; uI++)
   {
     if (('\0' == pcPath[uI]) ||
-        (('.' == pcPath[uI]) && ((uI + 1u) < uLen) && ('.' == pcPath[uI + 1u])) ||
-        (('.' == pcPath[uI]) && dm__http_is_pct2e(pcPath, uLen, uI + 1u)))
-    {
-      return 0;
-    }
-    if (('%' == pcPath[uI]) && ((uI + 2u) < uLen) && ('0' == pcPath[uI + 1u]) &&
-        ('0' == pcPath[uI + 2u]))
-    {
-      return 0;
-    }
-    if (dm__http_is_pct2e(pcPath, uLen, uI) && ((((uI + 3u) < uLen) && ('.' == pcPath[uI + 3u])) ||
-                                                dm__http_is_pct2e(pcPath, uLen, uI + 3u)))
+        (('.' == pcPath[uI]) && ((((uI + 1u) < uLen) && ('.' == pcPath[uI + 1u])) ||
+                                 dm__http_is_pct2e(pcPath, uLen, uI + 1u))) ||
+        (('%' == pcPath[uI]) && ((uI + 2u) < uLen) && ('0' == pcPath[uI + 1u]) &&
+         ('0' == pcPath[uI + 2u])) ||
+        (dm__http_is_pct2e(pcPath, uLen, uI) && ((((uI + 3u) < uLen) && ('.' == pcPath[uI + 3u])) ||
+                                                 dm__http_is_pct2e(pcPath, uLen, uI + 3u))))
     {
       return 0;
     }
@@ -397,15 +392,14 @@ static char *dm__http_strdup_tag(dm_in const char *pcSrc, dm_in uint32 u32Len)
 {
   char *pcCopy = (char *)dm_malloc_tag((size_t)u32Len + 1u, DM_MEM_TAG_HTTP);
 
-  if (NULL == pcCopy)
+  if (NULL != pcCopy)
   {
-    return NULL;
+    if (u32Len > 0u)
+    {
+      memcpy(pcCopy, pcSrc, (size_t)u32Len);
+    }
+    pcCopy[u32Len] = '\0';
   }
-  if (u32Len > 0u)
-  {
-    memcpy(pcCopy, pcSrc, (size_t)u32Len);
-  }
-  pcCopy[u32Len] = '\0';
   return pcCopy;
 }
 
@@ -471,17 +465,14 @@ static void dm__http_req_reset(dm_io dm__http_conn_st *pstConn)
     dm__http_str_free(&pstConn->apcExtHdrVal[u32I], 1);
   }
   pstConn->u32ExtHdrCount = 0u;
-  pstConn->pstStreamRoute = NULL;
-  pstConn->pvStreamCtx = NULL;
   pstConn->u64StreamRxBytes = 0u;
-  pstConn->u8StreamActive = 0u;
   pstConn->u32HeadBytes = 0u;
   pstConn->u32HeaderCount = 0u;
   pstConn->iHttpErrStatus = 0;
   pstConn->u8WantWsUpgrade = 0u;
 }
 
-/* ============================ 共享单定时器（Slowloris 头部超时） ============================ */
+/* ============ 共享单定时器（Slowloris 头部超时与 RFC 7230 §6.6 排空超时） ============ */
 
 static void dm__http_ensure_lists(void)
 {
@@ -523,17 +514,22 @@ static void dm__http_head_wait_del(dm_io dm__http_conn_st *pstConn)
   }
 }
 
-static void dm__http_head_wait_add(dm_io dm__http_conn_st *pstConn)
+static void dm__http_timer_wait_add(dm_io dm__http_conn_st *pstConn, dm_in uint32 u32TimeoutMs)
 {
   dm__http_ensure_lists();
   if (0u != pstConn->u8InHeadList)
   {
     dm_list_del_node(&pstConn->stHeadNode);
   }
-  pstConn->u64HeadDeadlineMs = dm_now(dm_default_loop()) + (uint64)g_stHttpOpt.u32HeaderTimeoutMs;
+  pstConn->u64HeadDeadlineMs = dm_now(dm_default_loop()) + (uint64)u32TimeoutMs;
   dm_list_add_tail(&g_stHttpHeadList, &pstConn->stHeadNode);
   pstConn->u8InHeadList = 1u;
   dm__http_timer_refresh();
+}
+
+static void dm__http_head_wait_add(dm_io dm__http_conn_st *pstConn)
+{
+  dm__http_timer_wait_add(pstConn, g_stHttpOpt.u32HeaderTimeoutMs);
 }
 
 static void dm__http_on_timer(dm_in dm_timer_st *pstTimer)
@@ -550,11 +546,12 @@ static void dm__http_on_timer(dm_in dm_timer_st *pstTimer)
   DM_LIST_FOREACH_SAFE(&g_stHttpHeadList, pstNode, pstNext)
   {
     dm__http_conn_st *pstConn = DM_LIST_ENTRY(pstNode, dm__http_conn_st, stHeadNode);
-    if ((u64Now >= pstConn->u64HeadDeadlineMs) && (DM__HTTP_ST_HEAD == pstConn->u8State) &&
-        (0u == pstConn->u8AwaitingReply))
+    int iHeadExp = (DM__HTTP_ST_HEAD == pstConn->u8State) && (0u == pstConn->u8AwaitingReply);
+    int iLingerExp = (DM__HTTP_ST_CLOSING == pstConn->u8State) && (0u != pstConn->u8ShuttingDown);
+    if ((u64Now >= pstConn->u64HeadDeadlineMs) && (iHeadExp || iLingerExp))
     {
       dm__http_head_wait_del(pstConn);
-      dm__http_close_conn_inner(pstConn, DM_TIMEOUT);
+      dm__http_close_conn_inner(pstConn, iHeadExp ? DM_TIMEOUT : pstConn->iCloseReason);
     }
   }
   dm__http_timer_refresh();
@@ -630,15 +627,27 @@ static dm__http_conn_st *dm__http_conn_find(dm_in dm_conn_id_t u64ConnID)
 static void dm__http_on_shutdown(dm_in dm_shutdown_st *pstReq, dm_in int iStatus)
 {
   dm__http_shutdown_st *pstSd = (dm__http_shutdown_st *)pstReq->data;
+  dm__http_conn_st *pstConn = NULL;
+  int iReason = DM_SUCCESS;
 
-  (void)iStatus;
-  if (NULL != pstSd)
+  if (NULL == pstSd)
   {
-    dm_conn_id_t u64ID = pstSd->u64ConnID;
-    int iReason = pstSd->iCloseReason;
-    dm_free_tag(pstSd);
-    dm__http_conn_close_by_id(u64ID, iReason);
+    return;
   }
+  pstConn = dm__http_conn_find(pstSd->u64ConnID);
+  iReason = pstSd->iCloseReason;
+  dm_free_tag(pstSd);
+  if ((NULL == pstConn) || (0u != pstConn->u8Closing))
+  {
+    return;
+  }
+  pstConn->u8ShutdownDone = 1u;
+  if ((DM_SUCCESS != iStatus) || (0u != pstConn->u8PeerEof) || (0u != pstConn->u8ReadStopped))
+  {
+    dm__http_close_conn_inner(pstConn, iReason);
+    return;
+  }
+  dm__http_timer_wait_add(pstConn, DM__HTTP_LINGER_MS);
 }
 
 static void dm__http_graceful_close(dm_io dm__http_conn_st *pstConn, dm_in int iReason)
@@ -650,9 +659,16 @@ static void dm__http_graceful_close(dm_io dm__http_conn_st *pstConn, dm_in int i
     return;
   }
   pstConn->u8ShuttingDown = 1u;
+  pstConn->u8ShutdownDone = 0u;
+  pstConn->iCloseReason = iReason;
   pstConn->u8State = DM__HTTP_ST_CLOSING;
   dm__http_head_wait_del(pstConn);
-  dm__http_read_stop(pstConn);
+  if ((0u == pstConn->u8PeerEof) && (0u != pstConn->u8ReadStopped) &&
+      (DM_SUCCESS ==
+       dm_read_start((dm_stream_st *)&pstConn->stTcp, dm__http_on_alloc, dm__http_on_read)))
+  {
+    pstConn->u8ReadStopped = 0u;
+  }
   pstSd = (dm__http_shutdown_st *)dm_malloc_tag(sizeof(dm__http_shutdown_st), DM_MEM_TAG_HTTP);
   if (NULL == pstSd)
   {
@@ -1003,13 +1019,8 @@ static int dm__http_reply_conn(dm_io dm__http_conn_st *pstConn, dm_in int iStatu
                                dm_in const char *pcContentType, dm_in const void *pvBody,
                                dm_in uint32 u32Len, dm_in uint8 u8ForceClose)
 {
-  dm_http_resp_st stResp;
-
-  memset(&stResp, 0, sizeof(stResp));
-  stResp.iStatus = iStatus;
-  stResp.pcContentType = pcContentType;
-  stResp.pvBody = pvBody;
-  stResp.u32BodyLen = u32Len;
+  dm_http_resp_st stResp = {
+      .iStatus = iStatus, .pcContentType = pcContentType, .pvBody = pvBody, .u32BodyLen = u32Len};
   return dm__http_reply_ex_conn(pstConn, &stResp, u8ForceClose);
 }
 
@@ -1373,9 +1384,6 @@ static int dm__http_start_stream_route(dm_io dm__http_conn_st *pstConn, dm_io ll
   iHRc = pstRoute->pfStreamHead(&stReq, pstRoute->pvUser, &pvCtx);
   if (DM_OK != iHRc)
   {
-    pstConn->u8StreamActive = 0u;
-    pstConn->pstStreamRoute = NULL;
-    pstConn->pvStreamCtx = NULL;
     if ((0u == pstConn->u8Closing) && (DM__HTTP_ST_CLOSING != pstConn->u8State))
     {
       pstConn->iHttpErrStatus = (DM_PERM == iHRc) ? 401 : ((DM_OVERFLOW == iHRc) ? 413 : 400);
@@ -1599,9 +1607,6 @@ static void dm__http_finish_ws_upgrade(dm_io dm__http_conn_st *pstConn, dm_in co
   }
 }
 
-static void dm__http_on_read(dm_in dm_stream_st *pstStream, dm_in ssize_t iNRead,
-                             dm_in const dm_buf_st *pstBuf);
-
 static void dm__http_stash_rx(dm_io dm__http_conn_st *pstConn, dm_in const char *pcData,
                               dm_in size_t uLen)
 {
@@ -1678,13 +1683,17 @@ static void dm__http_on_read(dm_in dm_stream_st *pstStream, dm_in ssize_t iNRead
   {
     if ((DM_EOF == iNRead) && (DM__HTTP_ST_SSE != pstConn->u8State) &&
         (DM__HTTP_ST_WS != pstConn->u8State) &&
-        ((0u != pstConn->u8AwaitingReply) || (pstConn->u32PendingWrites > 0u)))
+        ((0u != pstConn->u8AwaitingReply) || (pstConn->u32PendingWrites > 0u) ||
+         ((0u != pstConn->u8ShuttingDown) && (0u == pstConn->u8ShutdownDone))))
     {
       pstConn->u8PeerEof = 1u;
       dm__http_read_stop(pstConn);
       return;
     }
-    dm__http_close_conn_inner(pstConn, (int)iNRead);
+    dm__http_close_conn_inner(pstConn,
+                              ((0u != pstConn->u8ShuttingDown) && (0u != pstConn->u8ShutdownDone))
+                                  ? pstConn->iCloseReason
+                                  : (int)iNRead);
     return;
   }
   if ((0 == iNRead) || (0u != pstConn->u8Closing) || (0u != pstConn->u8ShuttingDown) ||
@@ -1800,6 +1809,7 @@ static int dm__http_listen(dm_io dm_loop_st *pstLoop, dm_in const char *pcAddr,
   struct sockaddr_storage stAddr;
   dm__http_ep_st *pstEp = NULL;
   int iIsV6 = 0;
+  int iBoundLen = (int)sizeof(stAddr);
   int iRc = DM_SUCCESS;
 
   if ((NULL == pstLoop) || (NULL == pstUp) || (NULL == ppvEp))
@@ -1839,20 +1849,14 @@ static int dm__http_listen(dm_io dm_loop_st *pstLoop, dm_in const char *pcAddr,
     return iRc;
   }
   g_u16HttpLastBoundPort = u16Port;
+  memset(&stAddr, 0, sizeof(stAddr));
+  if (0 == dm_tcp_getsockname(&pstEp->stServer, (struct sockaddr *)&stAddr, &iBoundLen))
   {
-    int iBoundLen = (int)sizeof(stAddr);
-    memset(&stAddr, 0, sizeof(stAddr));
-    if (0 == dm_tcp_getsockname(&pstEp->stServer, (struct sockaddr *)&stAddr, &iBoundLen))
-    {
-      if (AF_INET == stAddr.ss_family)
-      {
-        g_u16HttpLastBoundPort = ntohs(((const struct sockaddr_in *)&stAddr)->sin_port);
-      }
-      else if (AF_INET6 == stAddr.ss_family)
-      {
-        g_u16HttpLastBoundPort = ntohs(((const struct sockaddr_in6 *)&stAddr)->sin6_port);
-      }
-    }
+    g_u16HttpLastBoundPort = (AF_INET == stAddr.ss_family)
+                                 ? ntohs(((const struct sockaddr_in *)&stAddr)->sin_port)
+                                 : ((AF_INET6 == stAddr.ss_family)
+                                        ? ntohs(((const struct sockaddr_in6 *)&stAddr)->sin6_port)
+                                        : g_u16HttpLastBoundPort);
   }
   *ppvEp = pstEp;
   return DM_SUCCESS;
@@ -1889,14 +1893,9 @@ static void dm__http_proto_stop_ep(dm_io void *pvEp)
 
 int dm_http_config_set(dm_in const dm_http_opt_st *pstOpt)
 {
-  dm_http_opt_st stZero;
-  const dm_http_opt_st *pstUse = pstOpt;
+  dm_http_opt_st stZero = {0};
+  const dm_http_opt_st *pstUse = (NULL != pstOpt) ? pstOpt : &stZero;
 
-  if (NULL == pstUse)
-  {
-    memset(&stZero, 0, sizeof(stZero));
-    pstUse = &stZero;
-  }
   g_stHttpOpt.u32MaxHeaderBytes =
       (pstUse->u32MaxHeaderBytes > 0u) ? pstUse->u32MaxHeaderBytes : DM_HTTP_MAX_HEADER_BYTES;
   g_stHttpOpt.u32MaxBodyBytes =
@@ -1911,12 +1910,10 @@ int dm_http_config_set(dm_in const dm_http_opt_st *pstOpt)
 
 int dm_ext_http_register(void)
 {
-  static const dm_link_proto_st s_stHttpProto = {
-      DM_LINK_PROTO_HTTP,     "http",
-      dm__http_listen,        NULL,
-      dm__http_proto_send,    dm__http_proto_close_conn,
-      dm__http_proto_stop_ep,
-  };
+  static const dm_link_proto_st s_stHttpProto = {DM_LINK_PROTO_HTTP,    "http",
+                                                 dm__http_listen,       NULL,
+                                                 dm__http_proto_send,   dm__http_proto_close_conn,
+                                                 dm__http_proto_stop_ep};
   int iRc = DM_OK;
 
   dm_mem_tag_name(DM_MEM_TAG_HTTP, "ext.http");
